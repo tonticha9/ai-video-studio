@@ -1,4 +1,4 @@
-"""Kaggle GPU worker wa AI Video Studio (toleo la kasi, GPU 2 + fallback)."""
+"""Kaggle GPU worker wa AI Video Studio (toleo la kasi v2: self-test + ngazi za fallback)."""
 import gc
 import os
 import subprocess
@@ -15,15 +15,15 @@ MOCK = os.environ.get("MOCK") == "1"
 EXPAND = os.environ.get("EXPAND_PROMPTS") == "1"
 HEAD = {"X-Worker-Token": TOKEN}
 
-# --- Mipangilio ya kasi (unaweza kuzibadilisha kupitia environment variables) ---
-# STRATEGY: auto | gpu2 | offload
-#   gpu2    = model zote kwenye GPU (zimegawanywa kwenye GPU 2), hakuna offload
-#   offload = njia ya zamani (polepole lakini ilifanya kazi)
+# --- Mipangilio ---
+# STRATEGY:
+#   auto       = jaribu kwa mpangilio: gpu2_4bit -> gpu2_none -> offload
+#   gpu2_4bit  = fp16, text encoder 4-bit, model zimegawanywa GPU 2
+#   gpu2_none  = fp16, text encoder kamili (inaweza kukaa cpu), model nyingine GPU 2
+#   offload    = njia ya zamani (bf16 + sequential offload), polepole lakini imara
 STRATEGY = os.environ.get("STRATEGY", "auto")
-# DTYPE: fp16 | bf16   (T4 haina bf16 ya kweli, fp16 ni ya haraka zaidi)
+# DTYPE ya njia za gpu2: fp16 (haraka kwenye T4) au bf16
 DTYPE = os.environ.get("DTYPE", "fp16")
-# TEXT_QUANT: 4bit | 8bit | none   (inapunguza text encoder ya GB 15)
-TEXT_QUANT = os.environ.get("TEXT_QUANT", "4bit")
 
 MODEL_ID = "kandinskylab/Kandinsky-6.0-Lite-distill-5s-Diffusers"
 QUALITY = {"fast": dict(height=224, width=384, num_frames=49)}
@@ -98,18 +98,18 @@ def _load_offload():
     return p
 
 
-def _load_gpu2():
-    """Njia ya haraka: fp16, text encoder ndogo (4-bit), model zimegawanywa GPU 2."""
+def _load_gpu2(text_quant):
+    """Njia ya haraka: fp16, model zimegawanywa GPU 2."""
     import torch
     from diffusers import Kandinsky6TI2VAPipeline
 
     dtype = torch.float16 if DTYPE == "fp16" else torch.bfloat16
     kwargs = dict(torch_dtype=dtype)
 
-    if TEXT_QUANT in ("4bit", "8bit"):
+    if text_quant in ("4bit", "8bit"):
         from diffusers.quantizers import PipelineQuantizationConfig
 
-        if TEXT_QUANT == "4bit":
+        if text_quant == "4bit":
             backend = "bitsandbytes_4bit"
             quant_kwargs = dict(
                 load_in_4bit=True,
@@ -136,6 +136,33 @@ def _load_gpu2():
     return p
 
 
+def _build(name):
+    if name == "gpu2_4bit":
+        return _load_gpu2("4bit")
+    if name == "gpu2_none":
+        return _load_gpu2("none")
+    return _load_offload()
+
+
+def _selftest(p):
+    """Jaribio fupi (hatua 2, fremu 9) ili kugundua makosa kabla ya kazi halisi."""
+    import torch
+
+    started = time.time()
+    out = p(
+        prompt="a frog in a red shirt waves at the camera, natural sounds",
+        num_inference_steps=2,
+        guidance_scale=1.0,
+        expand_prompts=EXPAND,
+        height=224,
+        width=384,
+        num_frames=9,
+    )
+    del out
+    torch.cuda.empty_cache()
+    print(f"Self-test imepita (sekunde {round(time.time() - started)}).", flush=True)
+
+
 def _free_gpu():
     global pipe
     pipe = None
@@ -157,36 +184,44 @@ def load_pipe():
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import torch
 
-    strategy = STRATEGY
-    if strategy == "auto":
-        strategy = "gpu2" if torch.cuda.device_count() >= 2 else "offload"
+    if torch.cuda.device_count() < 2:
+        names = ["offload"]
+    elif STRATEGY == "auto":
+        names = ["gpu2_4bit", "gpu2_none", "offload"]
+    elif STRATEGY == "offload":
+        names = ["offload"]
+    else:
+        names = [STRATEGY, "offload"]
 
-    started = time.time()
-    if strategy == "gpu2":
+    for name in names:
+        started = time.time()
+        print(f"--- Najaribu strategy: {name} ---", flush=True)
+        candidate = None
         try:
-            pipe = _load_gpu2()
-            ACTIVE_STRATEGY = "gpu2"
+            candidate = _build(name)
+            if name != "offload":
+                _selftest(candidate)
+            pipe = candidate
+            ACTIVE_STRATEGY = name
+            print(
+                f"Modeli imepakiwa (strategy={name}, "
+                f"sekunde {round(time.time() - started)}).",
+                flush=True,
+            )
+            return
         except Exception:
             traceback.print_exc()
-            print("gpu2 imeshindikana; narudi kwenye offload.", flush=True)
+            print(f"{name} imeshindikana; naendelea na inayofuata.", flush=True)
+            candidate = None
             _free_gpu()
-            strategy = "offload"
 
-    if strategy == "offload":
-        pipe = _load_offload()
-        ACTIVE_STRATEGY = "offload"
-
-    print(
-        f"Modeli imepakiwa (strategy={ACTIVE_STRATEGY}, "
-        f"sekunde {round(time.time() - started)}).",
-        flush=True,
-    )
+    raise RuntimeError("Hakuna strategy iliyofanya kazi.")
 
 
 def fallback_to_offload():
-    """Ikiwa gpu2 inaishiwa memory, rudi kwenye njia ya zamani."""
+    """gpu2 ikishindwa wakati wa kazi, rudi kwenye njia ya zamani."""
     global pipe, ACTIVE_STRATEGY
-    print("OOM kwenye gpu2; napakia upya kwa offload...", flush=True)
+    print("Hitilafu kwenye gpu2; napakia upya kwa offload...", flush=True)
     _free_gpu()
     pipe = _load_offload()
     ACTIVE_STRATEGY = "offload"
@@ -226,10 +261,7 @@ def generate(job, output_path):
     import torch
     from diffusers.utils import encode_video
 
-    step_times = []
-
     def cancellation_callback(_pipeline, step_index, _timestep, callback_kwargs):
-        step_times.append(time.time())
         print(f"  hatua {step_index + 1}/10", flush=True)
         if job_is_cancelled(job["id"]):
             raise JobCancelled()
@@ -246,8 +278,7 @@ def generate(job, output_path):
     )
     t_gen = time.time()
     print(
-        f"Generation ({ACTIVE_STRATEGY}, {DTYPE}): "
-        f"sekunde {round(t_gen - t_start)}",
+        f"Generation ({ACTIVE_STRATEGY}): sekunde {round(t_gen - t_start)}",
         flush=True,
     )
 
@@ -273,16 +304,16 @@ def generate(job, output_path):
 
 
 def generate_with_fallback(job, output_path):
-    """Jaribu generate; ikiwa gpu2 ikipata OOM, badilisha kwenda offload na ujaribu tena."""
+    """Kosa lolote kwenye gpu2: badilisha kwenda offload na ujaribu tena mara moja."""
     if MOCK:
         return generate(job, output_path)
 
-    import torch
-
     try:
         return generate(job, output_path)
-    except torch.cuda.OutOfMemoryError:
-        if ACTIVE_STRATEGY != "gpu2":
+    except JobCancelled:
+        raise
+    except Exception:
+        if ACTIVE_STRATEGY == "offload":
             raise
         traceback.print_exc()
         fallback_to_offload()
