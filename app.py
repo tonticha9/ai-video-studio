@@ -1,4 +1,4 @@
-"""Studio ya Video ya AI - tovuti (Flask) inayopokea maombi na kuyapeleka kwa worker wa GPU (Kaggle)."""
+"""Flask API ya AI Video Studio: foleni, worker wa Kaggle, na kughairi kazi."""
 import hmac
 import os
 import re
@@ -18,14 +18,14 @@ WORKER_TOKEN = os.environ.get("WORKER_TOKEN", "")
 MAX_QUEUE = int(os.environ.get("MAX_QUEUE", "5"))
 MAX_SCENE = 500
 MAX_DIALOGUE = 300
-RUN_TIMEOUT = 25 * 60       # sekunde: kazi ikizidi muda huu inahesabiwa imeshindwa
+RUN_TIMEOUT = 25 * 60
 WORKER_ONLINE_SECS = 45
 KEEP_VIDEOS = 30
 QUALITIES = {"fast"}
 ID_RE = re.compile(r"^[0-9a-f]{12}$")
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 60 * 1024 * 1024  # video hadi MB 60
+app.config["MAX_CONTENT_LENGTH"] = 60 * 1024 * 1024
 
 
 def run(sql, args=(), fetch=None):
@@ -33,13 +33,13 @@ def run(sql, args=(), fetch=None):
     con.row_factory = sqlite3.Row
     try:
         cur = con.execute(sql, args)
-        res = None
+        result = None
         if fetch == "one":
-            res = cur.fetchone()
+            result = cur.fetchone()
         elif fetch == "all":
-            res = cur.fetchall()
+            result = cur.fetchall()
         con.commit()
-        return res
+        return result
     finally:
         con.close()
 
@@ -65,28 +65,32 @@ def worker_online():
 
 def expire_stale():
     now = time.time()
-    run("""UPDATE jobs SET status='failed', finished=?, error='Muda umeisha (worker huenda amezima).'
-           WHERE status='running' AND started < ?""", (now, now - RUN_TIMEOUT))
+    run("""UPDATE jobs SET status='failed', finished=?,
+           error='Muda umeisha (worker huenda amezima).'
+           WHERE status='running' AND started < ?""",
+        (now, now - RUN_TIMEOUT))
 
 
 def check_worker():
-    tok = request.headers.get("X-Worker-Token", "")
-    if not WORKER_TOKEN or not hmac.compare_digest(tok, WORKER_TOKEN):
+    token = request.headers.get("X-Worker-Token", "")
+    if not WORKER_TOKEN or not hmac.compare_digest(token, WORKER_TOKEN):
         abort(401)
 
 
 def cleanup_videos():
     files = sorted(
-        (os.path.join(VIDEO_DIR, f) for f in os.listdir(VIDEO_DIR) if f.endswith(".mp4")),
-        key=os.path.getmtime, reverse=True)
-    for f in files[KEEP_VIDEOS:]:
+        (os.path.join(VIDEO_DIR, name) for name in os.listdir(VIDEO_DIR)
+         if name.endswith(".mp4")),
+        key=os.path.getmtime,
+        reverse=True,
+    )
+    for path in files[KEEP_VIDEOS:]:
         try:
-            os.remove(f)
+            os.remove(path)
         except OSError:
             pass
 
 
-# ---------- kurasa na API za watumiaji ----------
 @app.get("/")
 def index():
     return send_from_directory(BASE_DIR, "index.html")
@@ -100,8 +104,11 @@ def healthz():
 @app.get("/api/status")
 def api_status():
     expire_stale()
-    n = run("SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued','running')", fetch="one")["n"]
-    return jsonify(worker_online=worker_online(), queue=n)
+    count = run(
+        "SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued','running')",
+        fetch="one",
+    )["n"]
+    return jsonify(worker_online=worker_online(), queue=count)
 
 
 @app.post("/api/jobs")
@@ -110,19 +117,31 @@ def api_create_job():
     scene = (data.get("scene") or "").strip()
     dialogue = (data.get("dialogue") or "").strip()
     quality = data.get("quality") or "fast"
+
     if len(scene) < 5:
         return jsonify(error="Eleza tukio (angalau herufi 5)."), 400
     if len(scene) > MAX_SCENE or len(dialogue) > MAX_DIALOGUE:
-        return jsonify(error=f"Maelezo ni marefu mno (tukio hadi {MAX_SCENE}, mazungumzo hadi {MAX_DIALOGUE})."), 400
+        return jsonify(
+            error=f"Maelezo ni marefu mno (tukio hadi {MAX_SCENE}, "
+                  f"mazungumzo hadi {MAX_DIALOGUE})."
+        ), 400
     if quality not in QUALITIES:
         return jsonify(error="Ubora haujulikani."), 400
+
     expire_stale()
-    n = run("SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued','running')", fetch="one")["n"]
-    if n >= MAX_QUEUE:
+    count = run(
+        "SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued','running')",
+        fetch="one",
+    )["n"]
+    if count >= MAX_QUEUE:
         return jsonify(error="Foleni imejaa, jaribu tena baadaye."), 429
+
     job_id = uuid.uuid4().hex[:12]
-    run("INSERT INTO jobs (id, created, status, scene, dialogue, quality) VALUES (?,?,?,?,?,?)",
-        (job_id, time.time(), "queued", scene, dialogue, quality))
+    run(
+        """INSERT INTO jobs (id, created, status, scene, dialogue, quality)
+           VALUES (?,?,?,?,?,?)""",
+        (job_id, time.time(), "queued", scene, dialogue, quality),
+    )
     return jsonify(id=job_id)
 
 
@@ -134,25 +153,88 @@ def api_get_job(job_id):
     row = run("SELECT * FROM jobs WHERE id=?", (job_id,), fetch="one")
     if not row:
         abort(404)
+
     ahead = 0
     if row["status"] == "queued":
-        ahead = run("""SELECT COUNT(*) AS n FROM jobs
-                       WHERE status IN ('queued','running') AND created < ?""",
-                    (row["created"],), fetch="one")["n"]
+        ahead = run(
+            """SELECT COUNT(*) AS n FROM jobs
+               WHERE status IN ('queued','running') AND created < ?""",
+            (row["created"],),
+            fetch="one",
+        )["n"]
+
     return jsonify(
-        id=row["id"], status=row["status"], ahead=ahead, error=row["error"],
+        id=row["id"],
+        status=row["status"],
+        ahead=ahead,
+        error=row["error"],
         video=f"/videos/{row['id']}.mp4" if row["status"] == "done" else None,
-        worker_online=worker_online())
+        worker_online=worker_online(),
+    )
+
+
+@app.post("/api/jobs/<job_id>/cancel")
+def api_cancel_job(job_id):
+    """Ghairi kazi ikiwa bado ipo kwenye foleni au inachakatwa."""
+    if not ID_RE.match(job_id):
+        abort(404)
+
+    expire_stale()
+    now = time.time()
+    con = sqlite3.connect(DB_PATH, timeout=10, isolation_level=None)
+    con.row_factory = sqlite3.Row
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute(
+            "SELECT status FROM jobs WHERE id=?", (job_id,)
+        ).fetchone()
+
+        if row is None:
+            con.execute("COMMIT")
+            abort(404)
+
+        if row["status"] not in ("queued", "running"):
+            con.execute("COMMIT")
+            return jsonify(
+                ok=False,
+                status=row["status"],
+                message="Kazi tayari imekamilika au imesimama.",
+            ), 409
+
+        con.execute(
+            """UPDATE jobs SET status='cancelled', finished=?,
+               error='Imeghairiwa na mtumiaji.'
+               WHERE id=? AND status IN ('queued','running')""",
+            (now, job_id),
+        )
+        con.execute("COMMIT")
+    except Exception:
+        if con.in_transaction:
+            con.execute("ROLLBACK")
+        raise
+    finally:
+        con.close()
+
+    # Ondoa faili lolote lililobaki kwa job hii.
+    try:
+        os.remove(os.path.join(VIDEO_DIR, f"{job_id}.mp4"))
+    except FileNotFoundError:
+        pass
+
+    return jsonify(ok=True, status="cancelled")
 
 
 @app.get("/videos/<job_id>.mp4")
 def get_video(job_id):
     if not ID_RE.match(job_id):
         abort(404)
-    return send_from_directory(VIDEO_DIR, f"{job_id}.mp4", mimetype="video/mp4", conditional=True)
+    return send_from_directory(
+        VIDEO_DIR, f"{job_id}.mp4",
+        mimetype="video/mp4", conditional=True
+    )
 
 
-# ---------- API za worker (Kaggle) ----------
+# ---------- API za worker wa Kaggle ----------
 @app.post("/api/worker/ping")
 def worker_ping():
     check_worker()
@@ -165,19 +247,30 @@ def worker_next():
     check_worker()
     touch_worker()
     expire_stale()
+
     con = sqlite3.connect(DB_PATH, timeout=10, isolation_level=None)
     con.row_factory = sqlite3.Row
     try:
         con.execute("BEGIN IMMEDIATE")
-        row = con.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
+        row = con.execute(
+            "SELECT * FROM jobs WHERE status='queued' ORDER BY created LIMIT 1"
+        ).fetchone()
         if row:
-            con.execute("UPDATE jobs SET status='running', started=? WHERE id=?", (time.time(), row["id"]))
+            con.execute(
+                "UPDATE jobs SET status='running', started=? "
+                "WHERE id=? AND status='queued'",
+                (time.time(), row["id"]),
+            )
         con.execute("COMMIT")
     finally:
         con.close()
+
     if not row:
         return "", 204
-    return jsonify(id=row["id"], scene=row["scene"], dialogue=row["dialogue"], quality=row["quality"])
+    return jsonify(
+        id=row["id"], scene=row["scene"],
+        dialogue=row["dialogue"], quality=row["quality"]
+    )
 
 
 @app.post("/api/worker/result/<job_id>")
@@ -186,14 +279,40 @@ def worker_result(job_id):
     touch_worker()
     if not ID_RE.match(job_id):
         abort(404)
+
     row = run("SELECT status FROM jobs WHERE id=?", (job_id,), fetch="one")
     if not row:
         abort(404)
-    f = request.files.get("video")
-    if not f:
+    if row["status"] == "cancelled":
+        return jsonify(error="Kazi imeghairiwa; video haitapokelewa."), 409
+    if row["status"] != "running":
+        return jsonify(error="Kazi haipo kwenye hali ya running."), 409
+
+    uploaded = request.files.get("video")
+    if not uploaded:
         return jsonify(error="video haipo"), 400
-    f.save(os.path.join(VIDEO_DIR, f"{job_id}.mp4"))
-    run("UPDATE jobs SET status='done', finished=?, error=NULL WHERE id=?", (time.time(), job_id))
+
+    final_path = os.path.join(VIDEO_DIR, f"{job_id}.mp4")
+    temp_path = final_path + ".uploading"
+    uploaded.save(temp_path)
+    os.replace(temp_path, final_path)
+
+    # UPDATE yenye sharti huzuia job iliyoghairiwa kuwa done tena.
+    changed = run(
+        """UPDATE jobs SET status='done', finished=?, error=NULL
+           WHERE id=? AND status='running'""",
+        (time.time(), job_id),
+    )
+    if changed is None:
+        # run() hurudisha None kwa UPDATE; soma status kuthibitisha ushindi wa race.
+        current = run("SELECT status FROM jobs WHERE id=?", (job_id,), fetch="one")
+        if not current or current["status"] != "done":
+            try:
+                os.remove(final_path)
+            except FileNotFoundError:
+                pass
+            return jsonify(error="Kazi ilighairiwa kabla video haijahifadhiwa."), 409
+
     cleanup_videos()
     return jsonify(ok=True)
 
@@ -204,10 +323,22 @@ def worker_fail(job_id):
     touch_worker()
     if not ID_RE.match(job_id):
         abort(404)
-    msg = ((request.get_json(silent=True) or {}).get("error") or "Hitilafu isiyojulikana")[:300]
-    run("UPDATE jobs SET status='failed', finished=?, error=? WHERE id=?", (time.time(), msg, job_id))
+
+    message = (
+        (request.get_json(silent=True) or {}).get("error")
+        or "Hitilafu isiyojulikana"
+    )[:300]
+    run(
+        """UPDATE jobs SET status='failed', finished=?, error=?
+           WHERE id=? AND status='running'""",
+        (time.time(), message, job_id),
+    )
     return jsonify(ok=True)
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 5000)),
+        debug=False,
+    )
