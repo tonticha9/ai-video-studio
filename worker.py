@@ -1,4 +1,5 @@
-"""Kaggle GPU worker wa AI Video Studio, mwenye uwezo wa kughairi kazi."""
+"""Kaggle GPU worker wa AI Video Studio (toleo la kasi, GPU 2 + fallback)."""
+import gc
 import os
 import subprocess
 import tempfile
@@ -14,10 +15,21 @@ MOCK = os.environ.get("MOCK") == "1"
 EXPAND = os.environ.get("EXPAND_PROMPTS") == "1"
 HEAD = {"X-Worker-Token": TOKEN}
 
+# --- Mipangilio ya kasi (unaweza kuzibadilisha kupitia environment variables) ---
+# STRATEGY: auto | gpu2 | offload
+#   gpu2    = model zote kwenye GPU (zimegawanywa kwenye GPU 2), hakuna offload
+#   offload = njia ya zamani (polepole lakini ilifanya kazi)
+STRATEGY = os.environ.get("STRATEGY", "auto")
+# DTYPE: fp16 | bf16   (T4 haina bf16 ya kweli, fp16 ni ya haraka zaidi)
+DTYPE = os.environ.get("DTYPE", "fp16")
+# TEXT_QUANT: 4bit | 8bit | none   (inapunguza text encoder ya GB 15)
+TEXT_QUANT = os.environ.get("TEXT_QUANT", "4bit")
+
 MODEL_ID = "kandinskylab/Kandinsky-6.0-Lite-distill-5s-Diffusers"
 QUALITY = {"fast": dict(height=224, width=384, num_frames=49)}
 
 pipe = None
+ACTIVE_STRATEGY = None
 
 
 class JobCancelled(Exception):
@@ -56,34 +68,133 @@ def build_prompt(scene, dialogue):
     return prompt + " No text or logos."
 
 
-def load_pipe():
-    global pipe
-    if MOCK:
-        print("MOCK mode: modeli ya GPU haitapakiwa.", flush=True)
-        return
-
-    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    import torch
-    from diffusers import Kandinsky6TI2VAPipeline
-
-    pipe = Kandinsky6TI2VAPipeline.from_pretrained(
-        MODEL_ID,
-        torch_dtype=torch.bfloat16,
-    )
-    pipe.enable_sequential_cpu_offload()
+# ----------------------------------------------------------------------------
+# Kupakia model
+# ----------------------------------------------------------------------------
+def _enable_vae_tiling(p):
     try:
-        pipe.vae.enable_tiling(
+        p.vae.enable_tiling(
             tile_sample_min_height=128,
             tile_sample_min_width=128,
             tile_sample_stride_height=96,
             tile_sample_stride_width=96,
         )
     except TypeError:
-        pipe.vae.enable_tiling()
-    pipe.vae.enable_slicing()
-    print("Modeli imepakiwa.", flush=True)
+        p.vae.enable_tiling()
+    p.vae.enable_slicing()
 
 
+def _load_offload():
+    """Njia ya zamani: bf16 + sequential offload (polepole, lakini inafanya kazi)."""
+    import torch
+    from diffusers import Kandinsky6TI2VAPipeline
+
+    p = Kandinsky6TI2VAPipeline.from_pretrained(
+        MODEL_ID,
+        torch_dtype=torch.bfloat16,
+    )
+    p.enable_sequential_cpu_offload()
+    _enable_vae_tiling(p)
+    return p
+
+
+def _load_gpu2():
+    """Njia ya haraka: fp16, text encoder ndogo (4-bit), model zimegawanywa GPU 2."""
+    import torch
+    from diffusers import Kandinsky6TI2VAPipeline
+
+    dtype = torch.float16 if DTYPE == "fp16" else torch.bfloat16
+    kwargs = dict(torch_dtype=dtype)
+
+    if TEXT_QUANT in ("4bit", "8bit"):
+        from diffusers.quantizers import PipelineQuantizationConfig
+
+        if TEXT_QUANT == "4bit":
+            backend = "bitsandbytes_4bit"
+            quant_kwargs = dict(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=dtype,
+            )
+        else:
+            backend = "bitsandbytes_8bit"
+            quant_kwargs = dict(load_in_8bit=True)
+
+        kwargs["quantization_config"] = PipelineQuantizationConfig(
+            quant_backend=backend,
+            quant_kwargs=quant_kwargs,
+            components_to_quantize=["text_encoder"],
+        )
+
+    n_gpu = torch.cuda.device_count()
+    kwargs["device_map"] = "balanced"
+    kwargs["max_memory"] = {i: "13GiB" for i in range(n_gpu)}
+
+    p = Kandinsky6TI2VAPipeline.from_pretrained(MODEL_ID, **kwargs)
+    print("Mgawanyo wa vifaa:", getattr(p, "hf_device_map", "haijulikani"), flush=True)
+    _enable_vae_tiling(p)
+    return p
+
+
+def _free_gpu():
+    global pipe
+    pipe = None
+    gc.collect()
+    try:
+        import torch
+
+        torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def load_pipe():
+    global pipe, ACTIVE_STRATEGY
+    if MOCK:
+        print("MOCK mode: modeli ya GPU haitapakiwa.", flush=True)
+        return
+
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    import torch
+
+    strategy = STRATEGY
+    if strategy == "auto":
+        strategy = "gpu2" if torch.cuda.device_count() >= 2 else "offload"
+
+    started = time.time()
+    if strategy == "gpu2":
+        try:
+            pipe = _load_gpu2()
+            ACTIVE_STRATEGY = "gpu2"
+        except Exception:
+            traceback.print_exc()
+            print("gpu2 imeshindikana; narudi kwenye offload.", flush=True)
+            _free_gpu()
+            strategy = "offload"
+
+    if strategy == "offload":
+        pipe = _load_offload()
+        ACTIVE_STRATEGY = "offload"
+
+    print(
+        f"Modeli imepakiwa (strategy={ACTIVE_STRATEGY}, "
+        f"sekunde {round(time.time() - started)}).",
+        flush=True,
+    )
+
+
+def fallback_to_offload():
+    """Ikiwa gpu2 inaishiwa memory, rudi kwenye njia ya zamani."""
+    global pipe, ACTIVE_STRATEGY
+    print("OOM kwenye gpu2; napakia upya kwa offload...", flush=True)
+    _free_gpu()
+    pipe = _load_offload()
+    ACTIVE_STRATEGY = "offload"
+
+
+# ----------------------------------------------------------------------------
+# Kutengeneza video
+# ----------------------------------------------------------------------------
 def generate(job, output_path):
     config = QUALITY.get(job["quality"], QUALITY["fast"])
     prompt = build_prompt(job["scene"], job["dialogue"])
@@ -115,11 +226,16 @@ def generate(job, output_path):
     import torch
     from diffusers.utils import encode_video
 
-    def cancellation_callback(_pipeline, _step_index, _timestep, callback_kwargs):
+    step_times = []
+
+    def cancellation_callback(_pipeline, step_index, _timestep, callback_kwargs):
+        step_times.append(time.time())
+        print(f"  hatua {step_index + 1}/10", flush=True)
         if job_is_cancelled(job["id"]):
             raise JobCancelled()
         return callback_kwargs
 
+    t_start = time.time()
     output = pipe(
         prompt=prompt,
         num_inference_steps=10,
@@ -128,21 +244,49 @@ def generate(job, output_path):
         callback_on_step_end=cancellation_callback,
         **config,
     )
+    t_gen = time.time()
+    print(
+        f"Generation ({ACTIVE_STRATEGY}, {DTYPE}): "
+        f"sekunde {round(t_gen - t_start)}",
+        flush=True,
+    )
 
     if job_is_cancelled(job["id"]):
         del output
         torch.cuda.empty_cache()
         raise JobCancelled()
 
+    audio = output.audio[0][None]
+    if hasattr(audio, "float"):
+        audio = audio.float().cpu()
+
     encode_video(
         output.frames[0],
         fps=24,
         output_path=output_path,
-        audio=output.audio[0][None],
+        audio=audio,
         audio_sample_rate=pipe.audio_sample_rate,
     )
+    print(f"Encode mp4: sekunde {round(time.time() - t_gen)}", flush=True)
     del output
     torch.cuda.empty_cache()
+
+
+def generate_with_fallback(job, output_path):
+    """Jaribu generate; ikiwa gpu2 ikipata OOM, badilisha kwenda offload na ujaribu tena."""
+    if MOCK:
+        return generate(job, output_path)
+
+    import torch
+
+    try:
+        return generate(job, output_path)
+    except torch.cuda.OutOfMemoryError:
+        if ACTIVE_STRATEGY != "gpu2":
+            raise
+        traceback.print_exc()
+        fallback_to_offload()
+        return generate(job, output_path)
 
 
 def heartbeat(stop_event):
@@ -168,7 +312,7 @@ def main():
         daemon=True,
     ).start()
 
-    print("Worker anasubiri kaziâ€¦", flush=True)
+    print("Worker anasubiri kazi...", flush=True)
 
     while True:
         try:
@@ -201,7 +345,7 @@ def main():
             started = time.time()
 
             try:
-                generate(job, output_path)
+                generate_with_fallback(job, output_path)
 
                 if job_is_cancelled(job_id):
                     raise JobCancelled()
