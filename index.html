@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="sw">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Studio ya Video ya AI</title>
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --line:#2a2f3a; --text:#eceff4; --muted:#9aa4b2; --accent:#ffb020; --ok:#3ecf8e; --bad:#ff6b6b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--text); }
+  .wrap { max-width: 640px; margin: 0 auto; padding: 16px; }
+  header { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:8px; }
+  h1 { font-size: 1.25rem; margin: 0; }
+  .pill { font-size:.75rem; padding:4px 10px; border-radius:999px; border:1px solid var(--line); color:var(--muted); white-space:nowrap; }
+  .pill.on { color:var(--ok); border-color:var(--ok); }
+  .pill.off { color:var(--bad); border-color:var(--bad); }
+  p.sub { color:var(--muted); margin: 4px 0 16px; font-size:.9rem; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:16px; }
+  label { display:block; font-size:.85rem; color:var(--muted); margin: 12px 0 6px; }
+  label:first-child { margin-top:0; }
+  textarea, select { width:100%; background:#10131a; color:var(--text); border:1px solid var(--line); border-radius:10px; padding:10px; font-size:1rem; font-family:inherit; }
+  textarea { min-height: 96px; resize: vertical; }
+  button { width:100%; margin-top:16px; background:var(--accent); color:#1a1200; border:0; border-radius:12px; padding:14px; font-size:1rem; font-weight:700; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .chips { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+  .chip { font-size:.8rem; padding:6px 10px; border:1px solid var(--line); border-radius:999px; background:transparent; color:var(--muted); width:auto; margin:0; font-weight:500; }
+  .count { text-align:right; font-size:.75rem; color:var(--muted); margin-top:4px; }
+  .status { display:flex; align-items:center; gap:10px; }
+  .spin { width:18px; height:18px; border:3px solid var(--line); border-top-color:var(--accent); border-radius:50%; animation: s 1s linear infinite; flex:none; }
+  @keyframes s { to { transform: rotate(360deg); } }
+  .err { color:var(--bad); }
+  video { width:100%; border-radius:12px; background:#000; margin-top:8px; }
+  a.dl { display:inline-block; margin-top:10px; color:var(--accent); }
+  .hidden { display:none; }
+  small { color:var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>🎬 Studio ya Video ya AI</h1>
+    <span id="pill" class="pill">inaangalia…</span>
+  </header>
+  <p class="sub">Andika tukio na wahusika, na AI itatengeneza video yenye sauti.</p>
+
+  <div class="card">
+    <label for="scene">Tukio (nani yupo wapi, anafanya nini)</label>
+    <textarea id="scene" maxlength="500" placeholder="Mfano: Simba mwenye shati la bluu na chura mwenye shati la njano wanaongea kijijini mchana wa jua kali."></textarea>
+    <div class="count"><span id="c1">0</span>/500</div>
+
+    <label for="dialogue">Mazungumzo (hiari: nani anasema nini)</label>
+    <textarea id="dialogue" maxlength="300" style="min-height:64px" placeholder="Mfano: Simba anasema 'Habari yako rafiki?', chura anajibu 'Nzuri sana!'"></textarea>
+    <div class="count"><span id="c2">0</span>/300</div>
+
+    <label for="quality">Ubora</label>
+    <select id="quality"><option value="fast">Haraka (video ya sekunde 2)</option></select>
+
+    <button id="go">Tengeneza video</button>
+
+    <div class="chips" id="chips"></div>
+  </div>
+
+  <div id="out" class="card hidden">
+    <div class="status"><div id="spin" class="spin"></div><div id="msg"></div></div>
+    <video id="vid" class="hidden" controls playsinline></video>
+    <a id="dl" class="dl hidden" download>⬇ Pakua video</a>
+    <div><small id="timer"></small></div>
+  </div>
+
+  <p class="sub"><small>Video inatengenezwa kwa GPU ya bure, kwa hiyo inachukua dakika chache. Usifunge ukurasa.</small></p>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const EXAMPLES = [
+  { t: "Nyani na mtalii", s: "Nyani mkubwa kwenye meza ya mbao kwenye kituo cha safari anamgusa mfuko wa mtalii wa kike mwenye kofia, naye anashtuka na kupiga kelele.", d: "Mtalii anasema kwa sauti 'Hey! Huo ni mfuko wangu!'" },
+  { t: "Simba na chura", s: "Simba mwenye shati la bluu na chura mwenye shati la njano wanaongea kijijini mchana wa jua kali, wakicheka.", d: "Simba anasema 'Habari yako rafiki?', chura anajibu 'Nzuri sana!'" },
+  { t: "Chura mwenye suruali", s: "Chura wa kuchekesha mwenye suruali ya buluu anatembea mtaani na kuongea na binadamu.", d: "Chura anasema 'Habari za asubuhi!'" }
+];
+EXAMPLES.forEach(e => {
+  const b = document.createElement("button");
+  b.className = "chip"; b.textContent = e.t;
+  b.onclick = () => { $("scene").value = e.s; $("dialogue").value = e.d; count(); };
+  $("chips").appendChild(b);
+});
+function count() { $("c1").textContent = $("scene").value.length; $("c2").textContent = $("dialogue").value.length; }
+$("scene").oninput = count; $("dialogue").oninput = count;
+
+async function refreshPill() {
+  try {
+    const r = await fetch("/api/status"); const j = await r.json();
+    const p = $("pill");
+    p.className = "pill " + (j.worker_online ? "on" : "off");
+    p.textContent = j.worker_online ? "GPU tayari" : "GPU imezimwa";
+  } catch (e) {}
+}
+refreshPill(); setInterval(refreshPill, 10000);
+
+let timerId = null, pollId = null, t0 = 0;
+function setBusy(b) { $("go").disabled = b; }
+function showMsg(text, spin, isErr) {
+  $("out").classList.remove("hidden");
+  $("msg").textContent = text; $("msg").className = isErr ? "err" : "";
+  $("spin").classList.toggle("hidden", !spin);
+}
+function startTimer() {
+  t0 = Date.now(); clearInterval(timerId);
+  timerId = setInterval(() => { $("timer").textContent = "Muda: " + Math.round((Date.now() - t0) / 1000) + " s"; }, 1000);
+}
+function stopTimer() { clearInterval(timerId); }
+
+async function poll(id) {
+  try {
+    const r = await fetch("/api/jobs/" + id);
+    if (!r.ok) throw new Error("Kazi haipatikani");
+    const j = await r.json();
+    if (j.status === "queued") {
+      showMsg(j.ahead > 0 ? "Foleni: wapo " + j.ahead + " mbele yako…" : "Inasubiri GPU…" + (j.worker_online ? "" : " (GPU imezimwa)"), true);
+    } else if (j.status === "running") {
+      showMsg("Video inatengenezwa…", true);
+    } else if (j.status === "done") {
+      stopTimer(); clearInterval(pollId); setBusy(false);
+      showMsg("Tayari! 🎉", false);
+      $("vid").src = j.video + "?t=" + Date.now(); $("vid").classList.remove("hidden");
+      $("dl").href = j.video; $("dl").classList.remove("hidden");
+      try { localStorage.removeItem("jobId"); } catch (e) {}
+    } else if (j.status === "failed") {
+      stopTimer(); clearInterval(pollId); setBusy(false);
+      showMsg("Imeshindwa: " + (j.error || "hitilafu"), false, true);
+      try { localStorage.removeItem("jobId"); } catch (e) {}
+    }
+  } catch (e) { showMsg("Tatizo la mtandao, najaribu tena…", true); }
+}
+function track(id) {
+  setBusy(true); startTimer();
+  $("vid").classList.add("hidden"); $("dl").classList.add("hidden");
+  showMsg("Imetumwa…", true);
+  clearInterval(pollId); poll(id); pollId = setInterval(() => poll(id), 3000);
+}
+
+$("go").onclick = async () => {
+  const scene = $("scene").value.trim();
+  if (scene.length < 5) { showMsg("Eleza tukio kwanza (angalau herufi 5).", false, true); return; }
+  setBusy(true);
+  try {
+    const r = await fetch("/api/jobs", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scene, dialogue: $("dialogue").value.trim(), quality: $("quality").value }) });
+    const j = await r.json();
+    if (!r.ok) { setBusy(false); showMsg(j.error || "Hitilafu", false, true); return; }
+    try { localStorage.setItem("jobId", j.id); } catch (e) {}
+    track(j.id);
+  } catch (e) { setBusy(false); showMsg("Tatizo la mtandao.", false, true); }
+};
+
+try { const old = localStorage.getItem("jobId"); if (old) track(old); } catch (e) {}
+</script>
+</body>
+</html>
