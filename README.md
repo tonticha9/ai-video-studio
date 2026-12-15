@@ -1,23 +1,23 @@
-# Studio ya Video ya AI
+# Studio ya Video ya AI (v4)
 
 Tovuti (Flask) kwenye Render + worker wa GPU kwenye Kaggle.
-Mtumiaji anaelezea wahusika na scenes kadhaa; kila scene inakuwa clip, na clips zinaunganishwa kuwa video moja.
 
-## Faili
-- `app.py` - seva ya Flask (foleni, scenes nyingi, progress, API za worker)
-- `index.html` - ukurasa wa mtumiaji
-- `worker.py` - unaendeshwa Kaggle (GPU): tafsiri, video, sauti ya Kiswahili, ffmpeg
-- `render.yaml`, `requirements.txt` - mipangilio ya Render
+## Uwezo
+- Mpango wa AI (LLM): anaelewa maandishi yasiyoeleweka, anagawa scenes, anauliza maswali, anapendekeza muda
+- Miradi ya hadi sekunde 120 kwa sehemu (≈16 s kila moja): unaendelea sehemu moja baada ya nyingine, kisha unaunganisha
+- Picha → Video, na picha ya rejea (hiari) kwa Maandishi → Video
+- Asilimia (kaduara), makadirio ya muda, na logi ya moja kwa moja
+- Sauti ya Kiswahili (Edge neural, MMS akiba), ubora Haraka/Wastani/Juu
+
+## Render: environment variables
+- `WORKER_TOKEN` (lazima)
+- `GEMINI_API_KEY` (hiari lakini inapendekezwa: AI ielewe maandishi na kuuliza maswali; unaweza kutumia kitufe kilekile cha Food-detection, ila angalia kikomo cha maombi)
+- `GEMINI_MODEL` (chaguo-msingi: gemini-flash-lite-latest, kama Food-detection)
 
 ## Kaggle (Cell 0)
 ```
 !pip install -q -U diffusers transformers accelerate bitsandbytes sentencepiece protobuf edge-tts av imageio-ffmpeg
 ```
 
-## Mipangilio ya hiari ya worker (environment variables)
-- `STRATEGY` = auto | gpu2_4bit | gpu2_none | offload
-- `DTYPE` = fp16 | bf16
-- `STEPS` = idadi ya hatua (chaguo-msingi 10)
-- `EXPAND_PROMPTS=1` = model iandike upya prompt fupi kuwa ya kina
-- `TRANSLATE=0` = zima tafsiri ya Kiswahili kwenda Kiingereza
-- `TTS_ENGINE` = auto (sauti za Microsoft Edge kwanza, MMS akiba) | edge | mms
+## Worker (hiari)
+`STRATEGY` (auto|gpu2_4bit|gpu2_none|offload), `DTYPE`, `STEPS`, `EXPAND_PROMPTS=1`, `TRANSLATE=0`, `TTS_ENGINE` (auto|edge|mms)
