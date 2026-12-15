@@ -33,6 +33,8 @@ STEPS = int(os.environ.get("STEPS", "10"))
 MODEL_ID = "kandinskylab/Kandinsky-6.0-Lite-distill-5s-Diffusers"
 TRANSLATE_ID = "facebook/nllb-200-distilled-600M"
 TTS_ID = "facebook/mms-tts-swh"
+# TTS_ENGINE: auto (edge kwanza, kisha MMS) | edge | mms
+TTS_ENGINE = os.environ.get("TTS_ENGINE", "auto")
 
 FPS = 24
 # Ukubwa lazima uwe kigawe cha 32. frames = 4k+1.
@@ -141,22 +143,50 @@ def _read_wav(path):
     return np.frombuffer(raw, dtype="<i2").astype("float32") / 32767.0, rate
 
 
-def _tts_line(text, wav_path):
-    """Tengeneza sauti ya mstari mmoja (Kiswahili). Rudisha sampling rate."""
-    if MOCK:
-        rate = 16000
-        import numpy as np
+_edge = {"voices": None, "failed": False}
 
-        seconds = max(0.6, min(4.0, 0.06 * len(text)))
-        t = np.linspace(0, seconds, int(rate * seconds), endpoint=False)
-        _write_wav(wav_path, 0.3 * np.sin(2 * np.pi * 220 * t), rate)
-        return rate
 
+def _edge_pick_voices():
+    """Chagua sauti ya kike na ya kiume ya Kiswahili (sw-TZ kwanza, kisha sw-KE)."""
+    import asyncio
+
+    import edge_tts
+
+    fallback = ["sw-KE-ZuriNeural", "sw-KE-RafikiNeural"]
+    try:
+        listing = asyncio.run(edge_tts.list_voices())
+    except Exception:
+        return fallback
+    sw = [v for v in listing if str(v.get("Locale", "")).lower().startswith("sw-")]
+    sw.sort(key=lambda v: 0 if str(v["Locale"]).lower() == "sw-tz" else 1)
+    female = next((v["ShortName"] for v in sw if v.get("Gender") == "Female"), None)
+    male = next((v["ShortName"] for v in sw if v.get("Gender") == "Male"), None)
+    picked = [female or fallback[0], male or fallback[1]]
+    print("Sauti za Kiswahili (Edge):", picked, flush=True)
+    return picked
+
+
+def _edge_line(text, wav_path, speaker_index):
+    import asyncio
+
+    import edge_tts
+
+    if _edge["voices"] is None:
+        _edge["voices"] = _edge_pick_voices()
+    voice = _edge["voices"][speaker_index % len(_edge["voices"])]
+    mp3_path = wav_path + ".mp3"
+    asyncio.run(edge_tts.Communicate(text, voice).save(mp3_path))
+    run_ffmpeg(["-i", mp3_path, "-ar", "24000", "-ac", "1", wav_path])
+    os.remove(mp3_path)
+    return 24000
+
+
+def _mms_line(text, wav_path):
     import torch
     from transformers import AutoTokenizer, VitsModel
 
     if _tts["model"] is None:
-        print("Napakia model ya sauti ya Kiswahili...", flush=True)
+        print("Napakia model ya sauti ya Kiswahili (MMS)...", flush=True)
         _tts["tok"] = AutoTokenizer.from_pretrained(TTS_ID)
         _tts["model"] = VitsModel.from_pretrained(TTS_ID).eval()
     tok, model = _tts["tok"], _tts["model"]
@@ -166,6 +196,29 @@ def _tts_line(text, wav_path):
     rate = int(model.config.sampling_rate)
     _write_wav(wav_path, wave_out, rate)
     return rate
+
+
+def _tts_line(text, wav_path, speaker_index=0):
+    """Tengeneza sauti ya mstari mmoja. Rudisha (sampling_rate, used_edge)."""
+    if MOCK:
+        import numpy as np
+
+        rate = 16000
+        seconds = max(0.6, min(4.0, 0.06 * len(text)))
+        t = np.linspace(0, seconds, int(rate * seconds), endpoint=False)
+        _write_wav(wav_path, 0.3 * np.sin(2 * np.pi * 220 * t), rate)
+        return rate, False
+
+    if TTS_ENGINE in ("auto", "edge") and not _edge["failed"]:
+        try:
+            return _edge_line(text, wav_path, speaker_index), True
+        except Exception:
+            traceback.print_exc()
+            _edge["failed"] = True
+            print("Sauti ya Edge imeshindikana; natumia MMS.", flush=True)
+            if TTS_ENGINE == "edge":
+                raise
+    return _mms_line(text, wav_path), False
 
 
 def _shift_pitch(src, dst, rate, factor):
@@ -211,10 +264,15 @@ def make_voice(dialogue, speakers, out_wav, workdir):
                 continue
             if name not in speakers:
                 speakers[name] = len(speakers)
-            factor = PITCH[speakers[name] % len(PITCH)]
+            speaker_index = speakers[name]
             raw_wav = os.path.join(workdir, f"line{index}_raw.wav")
             shifted = os.path.join(workdir, f"line{index}.wav")
-            rate = _tts_line(spoken, raw_wav)
+            rate, used_edge = _tts_line(spoken, raw_wav, speaker_index)
+            if used_edge:
+                # Sauti 2 halisi (kike/kiume); wahusika wa 3+ wanabadilishwa urefu kidogo.
+                factor = 1.0 if speaker_index < 2 else PITCH[speaker_index % len(PITCH)]
+            else:
+                factor = PITCH[speaker_index % len(PITCH)]
             _shift_pitch(raw_wav, shifted, rate, factor)
             samples, rate_final = _read_wav(shifted)
             pieces.append(samples)
