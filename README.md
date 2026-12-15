@@ -11,7 +11,7 @@ Mtumiaji anaelezea wahusika na scenes kadhaa; kila scene inakuwa clip, na clips 
 
 ## Kaggle (Cell 0)
 ```
-!pip install -q -U diffusers transformers accelerate bitsandbytes sentencepiece protobuf av imageio-ffmpeg
+!pip install -q -U diffusers transformers accelerate bitsandbytes sentencepiece protobuf edge-tts av imageio-ffmpeg
 ```
 
 ## Mipangilio ya hiari ya worker (environment variables)
@@ -20,3 +20,4 @@ Mtumiaji anaelezea wahusika na scenes kadhaa; kila scene inakuwa clip, na clips 
 - `STEPS` = idadi ya hatua (chaguo-msingi 10)
 - `EXPAND_PROMPTS=1` = model iandike upya prompt fupi kuwa ya kina
 - `TRANSLATE=0` = zima tafsiri ya Kiswahili kwenda Kiingereza
+- `TTS_ENGINE` = auto (sauti za Microsoft Edge kwanza, MMS akiba) | edge | mms
