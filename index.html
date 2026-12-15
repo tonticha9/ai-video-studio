@@ -197,9 +197,65 @@ button.cancel:disabled {
 }
 
 small { color:var(--muted); }
+
+.scene {
+  border:1px solid var(--line);
+  border-radius:12px;
+  padding:12px;
+  margin-top:12px;
+  background:#141821;
+}
+.scene h3 {
+  margin:0 0 4px;
+  font-size:.9rem;
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+}
+.scene textarea { min-height:72px; }
+.scene textarea.dlg { min-height:52px; }
+button.ghost {
+  background:transparent;
+  color:var(--accent);
+  border:1px dashed var(--accent);
+  margin-top:12px;
+}
+button.mini {
+  width:auto;
+  margin:0;
+  padding:4px 10px;
+  font-size:.75rem;
+  background:#2a2f3a;
+  color:var(--muted);
+  font-weight:500;
+}
+.opts { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+.chk {
+  display:flex;
+  gap:8px;
+  align-items:flex-start;
+  margin-top:12px;
+  color:var(--muted);
+  font-size:.85rem;
+}
+.chk input { margin-top:3px; }
+.est { color:var(--muted); font-size:.8rem; margin-top:10px; }
+.bar {
+  height:8px;
+  background:var(--line);
+  border-radius:99px;
+  margin-top:10px;
+  overflow:hidden;
+}
+.bar > div {
+  height:100%;
+  width:0;
+  background:var(--accent);
+  transition:width .4s;
+}
+
 </style>
 </head>
-
 <body>
 
 <div class="wrap">
@@ -210,45 +266,62 @@ small { color:var(--muted); }
 </header>
 
 <p class="sub">
-Andika tukio na wahusika, na AI itatengeneza video yenye sauti.
+Eleza wahusika mara moja, kisha andika scenes. Kila scene inakuwa clip, zote zinaunganishwa kuwa video moja.
 </p>
 
 <div class="card">
 
-  <label for="scene">
-    Tukio (nani yupo wapi, anafanya nini)
+  <label for="characters">
+    Wahusika (eleza sura yao kwa undani, itatumika kwenye kila scene)
   </label>
-
   <textarea
-    id="scene"
-    maxlength="500"
-    placeholder="Mfano: Simba mwenye shati la bluu na chura mwenye shati la njano wanaongea kijijini mchana wa jua kali."
+    id="characters"
+    maxlength="600"
+    placeholder="Mfano: Simba mkubwa mwenye manyoya ya dhahabu na kovu jichoni, amevaa shati la bluu. Chura mdogo wa kijani mwenye shati la njano."
   ></textarea>
 
-  <div class="count">
-    <span id="c1">0</span>/500
+  <div id="scenes"></div>
+
+  <button id="addScene" class="ghost" type="button">+ Ongeza scene</button>
+
+  <div class="opts">
+    <div>
+      <label for="lang">Lugha ya maelezo</label>
+      <select id="lang">
+        <option value="sw">Kiswahili</option>
+        <option value="en">English</option>
+      </select>
+    </div>
+    <div>
+      <label for="voice">Sauti ya mazungumzo</label>
+      <select id="voice">
+        <option value="tts">Kiswahili (sauti ya kompyuta)</option>
+        <option value="model">Sauti ya model (Kiingereza)</option>
+      </select>
+    </div>
+    <div>
+      <label for="quality">Ubora</label>
+      <select id="quality">
+        <option value="fast">Haraka (224x384)</option>
+        <option value="balanced">Wastani (320x576)</option>
+        <option value="high">Juu (480x832)</option>
+      </select>
+    </div>
+    <div>
+      <label for="length">Urefu wa kila scene</label>
+      <select id="length">
+        <option value="2">Sekunde 2</option>
+        <option value="4">Sekunde 4</option>
+      </select>
+    </div>
   </div>
 
-  <label for="dialogue">
-    Mazungumzo (hiari: nani anasema nini)
+  <label class="chk">
+    <input type="checkbox" id="chain" checked>
+    <span>Endeleza scene kwa mfululizo (fremu ya mwisho ya scene moja inakuwa mwanzo wa inayofuata, husaidia wahusika kufanana)</span>
   </label>
 
-  <textarea
-    id="dialogue"
-    maxlength="300"
-    style="min-height:64px"
-    placeholder="Mfano: Simba anasema 'Habari yako rafiki?', chura anajibu 'Nzuri sana!'"
-  ></textarea>
-
-  <div class="count">
-    <span id="c2">0</span>/300
-  </div>
-
-  <label for="quality">Ubora</label>
-
-  <select id="quality">
-    <option value="fast">Haraka (video ya sekunde 2)</option>
-  </select>
+  <div class="est" id="est"></div>
 
   <button id="go">
     Tengeneza video
@@ -265,27 +338,15 @@ Andika tukio na wahusika, na AI itatengeneza video yenye sauti.
     <div id="msg"></div>
   </div>
 
-  <!-- KITufe CHA CANCEL -->
-  <button
-    id="cancel"
-    class="cancel hidden"
-    type="button"
-  >
+  <div class="bar hidden" id="bar"><div id="barfill"></div></div>
+
+  <button id="cancel" class="cancel hidden" type="button">
     Ghairi video
   </button>
 
-  <video
-    id="vid"
-    class="hidden"
-    controls
-    playsinline
-  ></video>
+  <video id="vid" class="hidden" controls playsinline></video>
 
-  <a
-    id="dl"
-    class="dl hidden"
-    download
-  >
+  <a id="dl" class="dl hidden" download>
     ⬇ Pakua video
   </a>
 
@@ -297,7 +358,7 @@ Andika tukio na wahusika, na AI itatengeneza video yenye sauti.
 
 <p class="sub">
   <small>
-    Video inatengenezwa kwa GPU ya bure, kwa hiyo inachukua dakika chache. Usifunge ukurasa.
+    Video inatengenezwa kwa GPU ya bure, kwa hiyo inachukua dakika chache (scenes nyingi = muda mrefu zaidi). Usifunge ukurasa.
   </small>
 </p>
 
@@ -306,447 +367,274 @@ Andika tukio na wahusika, na AI itatengeneza video yenye sauti.
 <script>
 
 const $ = id => document.getElementById(id);
+const MAX_SCENES = 12;
 
 const EXAMPLES = [
-
   {
-    t:"Nyani na mtalii",
-    s:"Nyani mkubwa kwenye meza ya mbao kwenye kituo cha safari anamgusa mfuko wa mtalii wa kike mwenye kofia, naye anashtuka na kupiga kelele.",
-    d:"Mtalii anasema kwa sauti 'Hey! Huo ni mfuko wangu!'"
+    t: "Simba na chura",
+    c: "Simba mkubwa mwenye manyoya ya dhahabu, amevaa shati la bluu. Chura mdogo wa kijani, amevaa shati la njano.",
+    scenes: [
+      { s: "Simba na chura wanakutana kijijini mchana wa jua kali na kusalimiana kwa kupungia mikono.",
+        d: "Simba: Habari yako rafiki?\nChura: Nzuri sana!" },
+      { s: "Simba na chura wanatembea pamoja kwenye njia ya udongo wakicheka.",
+        d: "Chura: Twende sokoni leo." }
+    ]
   },
-
   {
-    t:"Simba na chura",
-    s:"Simba mwenye shati la bluu na chura mwenye shati la njano wanaongea kijijini mchana wa jua kali, wakicheka.",
-    d:"Simba anasema 'Habari yako rafiki?', chura anajibu 'Nzuri sana!'"
+    t: "Nyani na mtalii",
+    c: "Nyani mkubwa wa kahawia. Mtalii wa kike mwenye kofia ya majani na shati jeupe.",
+    scenes: [
+      { s: "Nyani yuko kwenye meza ya mbao kwenye kituo cha safari na anaangalia mfuko wa mtalii.", d: "" },
+      { s: "Nyani anagusa mfuko, mtalii anashtuka na kuinua mikono.",
+        d: "Mtalii: Hey! Huo ni mfuko wangu!" }
+    ]
   },
-
   {
-    t:"Chura mwenye suruali",
-    s:"Chura wa kuchekesha mwenye suruali ya buluu anatembea mtaani na kuongea na binadamu.",
-    d:"Chura anasema 'Habari za asubuhi!'"
+    t: "Chura mwenye suruali",
+    c: "Chura wa kijani wa kuchekesha mwenye suruali ya buluu.",
+    scenes: [
+      { s: "Chura anatembea mtaani asubuhi na kuongea na binadamu.", d: "Chura: Habari za asubuhi!" }
+    ]
   }
-
 ];
 
+function sceneCount() { return $("scenes").children.length; }
+
+function renumber() {
+  [...$("scenes").children].forEach((el, i) => {
+    el.querySelector(".sn").textContent = "Scene " + (i + 1);
+    el.querySelector(".rm").classList.toggle("hidden", sceneCount() === 1);
+  });
+  $("addScene").classList.toggle("hidden", sceneCount() >= MAX_SCENES);
+  estimate();
+}
+
+function addScene(scene, dialogue) {
+  if (sceneCount() >= MAX_SCENES) return;
+  const el = document.createElement("div");
+  el.className = "scene";
+  el.innerHTML =
+    '<h3><span class="sn"></span>' +
+    '<button type="button" class="mini rm">Ondoa</button></h3>' +
+    '<label>Tukio (nani yupo wapi, anafanya nini)</label>' +
+    '<textarea class="sc" maxlength="500" placeholder="Mfano: Simba na chura wanaongea kijijini mchana."></textarea>' +
+    '<label>Mazungumzo (hiari). Andika kama: Jina: maneno</label>' +
+    '<textarea class="dlg" maxlength="300" placeholder="Simba: Habari yako rafiki?\nChura: Nzuri sana!"></textarea>';
+  el.querySelector(".sc").value = scene || "";
+  el.querySelector(".dlg").value = dialogue || "";
+  el.querySelector(".rm").onclick = () => { el.remove(); renumber(); };
+  $("scenes").appendChild(el);
+  renumber();
+}
+
+function getScenes() {
+  return [...$("scenes").children].map(el => ({
+    scene: el.querySelector(".sc").value.trim(),
+    dialogue: el.querySelector(".dlg").value.trim()
+  })).filter(x => x.scene || x.dialogue);
+}
+
+function estimate() {
+  const n = getScenes().length || sceneCount();
+  const secs = n * parseInt($("length").value, 10);
+  $("est").textContent = "Video itakuwa takriban sekunde " + secs + " (scenes " + n + ").";
+}
+
+$("addScene").onclick = () => addScene("", "");
+$("length").onchange = estimate;
+$("scenes").addEventListener("input", estimate);
+
+function loadExample(e) {
+  $("characters").value = e.c;
+  $("scenes").innerHTML = "";
+  e.scenes.forEach(x => addScene(x.s, x.d));
+}
+
 EXAMPLES.forEach(e => {
-
   const b = document.createElement("button");
-
   b.className = "chip";
   b.textContent = e.t;
-
-  b.onclick = () => {
-    $("scene").value = e.s;
-    $("dialogue").value = e.d;
-    count();
-  };
-
+  b.onclick = () => loadExample(e);
   $("chips").appendChild(b);
-
 });
 
-function count() {
-  $("c1").textContent = $("scene").value.length;
-  $("c2").textContent = $("dialogue").value.length;
-}
+addScene("", "");
 
-$("scene").oninput = count;
-$("dialogue").oninput = count;
-
+$("lang").onchange = () => {
+  // Sauti ya TTS ni ya Kiswahili tu.
+  if ($("lang").value !== "sw") $("voice").value = "model";
+};
 
 // GPU STATUS
-
 async function refreshPill() {
-
   try {
-
     const r = await fetch("/api/status");
     const j = await r.json();
-
     const p = $("pill");
-
-    p.className = "pill " + (
-      j.worker_online ? "on" : "off"
-    );
-
-    p.textContent = j.worker_online
-      ? "GPU tayari"
-      : "GPU imezimwa";
-
+    p.className = "pill " + (j.worker_online ? "on" : "off");
+    p.textContent = j.worker_online ? "GPU tayari" : "GPU imezimwa";
   } catch (e) {}
-
 }
-
 refreshPill();
 setInterval(refreshPill, 10000);
 
-
 // JOB MANAGEMENT
-
 let timerId = null;
 let pollId = null;
 let t0 = 0;
 let activeJobId = null;
 
-
 function setBusy(b) {
-
   $("go").disabled = b;
-
-  $("cancel").classList.toggle(
-    "hidden",
-    !b
-  );
-
+  $("cancel").classList.toggle("hidden", !b);
+  if (!b) $("bar").classList.add("hidden");
 }
-
 
 function showMsg(text, spin, isErr) {
-
   $("out").classList.remove("hidden");
-
   $("msg").textContent = text;
-
   $("msg").className = isErr ? "err" : "";
-
-  $("spin").classList.toggle(
-    "hidden",
-    !spin
-  );
-
+  $("spin").classList.toggle("hidden", !spin);
 }
 
+function setBar(done, total) {
+  $("bar").classList.remove("hidden");
+  $("barfill").style.width = Math.min(100, Math.round(100 * done / Math.max(total, 1))) + "%";
+}
 
 function startTimer() {
-
   t0 = Date.now();
-
   clearInterval(timerId);
-
   timerId = setInterval(() => {
-
-    $("timer").textContent =
-      "Muda: " +
-      Math.round((Date.now() - t0) / 1000) +
-      " s";
-
+    const s = Math.round((Date.now() - t0) / 1000);
+    $("timer").textContent = "Muda: " + Math.floor(s / 60) + " dk " + (s % 60) + " s";
   }, 1000);
-
 }
 
+function stopTimer() { clearInterval(timerId); }
 
-function stopTimer() {
-  clearInterval(timerId);
+function finish() {
+  stopTimer();
+  clearInterval(pollId);
+  setBusy(false);
+  activeJobId = null;
+  try { localStorage.removeItem("jobId"); } catch (e) {}
 }
-
 
 // CHECK JOB STATUS
-
 async function poll(id) {
-
   try {
-
     const r = await fetch("/api/jobs/" + id);
-
-    if (!r.ok) {
-      throw new Error("Kazi haipatikani");
-    }
-
+    if (!r.ok) throw new Error("Kazi haipatikani");
     const j = await r.json();
 
-
     if (j.status === "queued") {
-
       showMsg(
         j.ahead > 0
           ? "Foleni: wapo " + j.ahead + " mbele yako…"
-          : "Inasubiri GPU…" +
-            (j.worker_online ? "" : " (GPU imezimwa)"),
+          : "Inasubiri GPU…" + (j.worker_online ? "" : " (GPU imezimwa)"),
         true
       );
-
-    }
-
-
-    else if (j.status === "running") {
-
+    } else if (j.status === "running") {
+      const total = j.total_clips || 1;
+      const done = j.done_clips || 0;
       showMsg(
-        "Video inatengenezwa…",
+        "Inatengenezwa: " + (j.stage || "inaanza") + " (" + done + "/" + total + ")",
         true
       );
-
-    }
-
-
-    else if (j.status === "cancelled") {
-
-      stopTimer();
-
-      clearInterval(pollId);
-
-      setBusy(false);
-
-      activeJobId = null;
-
-      showMsg(
-        "Video imeghairiwa.",
-        false
-      );
-
-      try {
-        localStorage.removeItem("jobId");
-      } catch (e) {}
-
-    }
-
-
-    else if (j.status === "done") {
-
-      stopTimer();
-
-      clearInterval(pollId);
-
-      setBusy(false);
-
-      activeJobId = null;
-
-      showMsg(
-        "Tayari! 🎉",
-        false
-      );
-
-      $("vid").src =
-        j.video + "?t=" + Date.now();
-
+      setBar(done, total);
+    } else if (j.status === "cancelled") {
+      finish();
+      showMsg("Video imeghairiwa.", false);
+    } else if (j.status === "done") {
+      finish();
+      showMsg("Tayari! 🎉", false);
+      $("vid").src = j.video + "?t=" + Date.now();
       $("vid").classList.remove("hidden");
-
       $("dl").href = j.video;
-
       $("dl").classList.remove("hidden");
-
-      try {
-        localStorage.removeItem("jobId");
-      } catch (e) {}
-
+    } else if (j.status === "failed") {
+      finish();
+      showMsg("Imeshindwa: " + (j.error || "hitilafu"), false, true);
     }
-
-
-    else if (j.status === "failed") {
-
-      stopTimer();
-
-      clearInterval(pollId);
-
-      setBusy(false);
-
-      activeJobId = null;
-
-      showMsg(
-        "Imeshindwa: " + (j.error || "hitilafu"),
-        false,
-        true
-      );
-
-      try {
-        localStorage.removeItem("jobId");
-      } catch (e) {}
-
-    }
-
   } catch (e) {
-
-    showMsg(
-      "Tatizo la mtandao, najaribu tena…",
-      true
-    );
-
+    showMsg("Tatizo la mtandao, najaribu tena…", true);
   }
-
 }
-
 
 // TRACK JOB
-
 function track(id) {
-
   activeJobId = id;
-
   setBusy(true);
-
   startTimer();
-
   $("vid").classList.add("hidden");
   $("dl").classList.add("hidden");
-
   showMsg("Imetumwa…", true);
-
   clearInterval(pollId);
-
   poll(id);
-
-  pollId = setInterval(
-    () => poll(id),
-    3000
-  );
-
+  pollId = setInterval(() => poll(id), 3000);
 }
 
-
 // CANCEL VIDEO
-
 $("cancel").onclick = async () => {
-
   if (!activeJobId) return;
-
   const id = activeJobId;
-
   $("cancel").disabled = true;
-
   $("cancel").textContent = "Inaghairi...";
-
   try {
-
-    const response = await fetch(
-      "/api/jobs/" + id + "/cancel",
-      {
-        method:"POST"
-      }
-    );
-
+    const response = await fetch("/api/jobs/" + id + "/cancel", { method: "POST" });
     const result = await response.json();
-
-    if (!response.ok) {
-
-      throw new Error(
-        result.message ||
-        "Imeshindikana kughairi video."
-      );
-
-    }
-
-    showMsg(
-      "Ombi la kughairi limepokelewa...",
-      true
-    );
-
+    if (!response.ok) throw new Error(result.message || "Imeshindikana kughairi video.");
+    showMsg("Ombi la kughairi limepokelewa...", true);
     await poll(id);
-
   } catch (error) {
-
-    showMsg(
-      error.message || "Tatizo la kughairi video.",
-      false,
-      true
-    );
-
+    showMsg(error.message || "Tatizo la kughairi video.", false, true);
   } finally {
-
     $("cancel").disabled = false;
-
     $("cancel").textContent = "Ghairi video";
-
   }
-
 };
-
 
 // CREATE VIDEO
-
 $("go").onclick = async () => {
-
-  const scene = $("scene").value.trim();
-
-  if (scene.length < 5) {
-
-    showMsg(
-      "Eleza tukio kwanza (angalau herufi 5).",
-      false,
-      true
-    );
-
+  const scenes = getScenes();
+  if (!scenes.length || scenes.some(x => x.scene.length < 5)) {
+    showMsg("Kila scene ielezwe (angalau herufi 5).", false, true);
     return;
-
   }
-
   setBusy(true);
-
   try {
-
-    const r = await fetch(
-      "/api/jobs",
-      {
-        method:"POST",
-
-        headers:{
-          "Content-Type":"application/json"
-        },
-
-        body:JSON.stringify({
-
-          scene,
-
-          dialogue:$("dialogue").value.trim(),
-
-          quality:$("quality").value
-
-        })
-
-      }
-    );
-
+    const r = await fetch("/api/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        characters: $("characters").value.trim(),
+        scenes,
+        lang: $("lang").value,
+        voice: $("voice").value,
+        quality: $("quality").value,
+        length: parseInt($("length").value, 10),
+        chain: $("chain").checked
+      })
+    });
     const j = await r.json();
-
     if (!r.ok) {
-
       setBusy(false);
-
-      showMsg(
-        j.error || "Hitilafu",
-        false,
-        true
-      );
-
+      showMsg(j.error || "Hitilafu", false, true);
       return;
-
     }
-
-    try {
-
-      localStorage.setItem(
-        "jobId",
-        j.id
-      );
-
-    } catch (e) {}
-
+    try { localStorage.setItem("jobId", j.id); } catch (e) {}
     track(j.id);
-
   } catch (e) {
-
     setBusy(false);
-
-    showMsg(
-      "Tatizo la mtandao.",
-      false,
-      true
-    );
-
+    showMsg("Tatizo la mtandao.", false, true);
   }
-
 };
 
-
 // RESTORE PREVIOUS JOB
-
 try {
-
   const old = localStorage.getItem("jobId");
-
-  if (old) {
-    track(old);
-  }
-
+  if (old) track(old);
 } catch (e) {}
 
 </script>
