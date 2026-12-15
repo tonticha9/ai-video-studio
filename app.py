@@ -1,5 +1,6 @@
 """Flask API ya AI Video Studio: foleni, worker wa Kaggle, na kughairi kazi."""
 import hmac
+import json
 import os
 import re
 import sqlite3
@@ -18,10 +19,15 @@ WORKER_TOKEN = os.environ.get("WORKER_TOKEN", "")
 MAX_QUEUE = int(os.environ.get("MAX_QUEUE", "5"))
 MAX_SCENE = 500
 MAX_DIALOGUE = 300
-RUN_TIMEOUT = 25 * 60
+MAX_CHARACTERS = 600
+MAX_SCENES = 12
+RUN_TIMEOUT = 90 * 60
 WORKER_ONLINE_SECS = 45
 KEEP_VIDEOS = 30
-QUALITIES = {"fast"}
+QUALITIES = {"fast", "balanced", "high"}
+LANGS = {"sw", "en"}
+VOICES = {"tts", "model"}
+LENGTHS = {2, 4}
 ID_RE = re.compile(r"^[0-9a-f]{12}$")
 
 app = Flask(__name__)
@@ -49,6 +55,18 @@ def init_db():
         id TEXT PRIMARY KEY, created REAL, started REAL, finished REAL,
         status TEXT, scene TEXT, dialogue TEXT, quality TEXT, error TEXT)""")
     run("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v REAL)")
+    # Ongeza safu mpya kwenye database ya zamani (migration salama).
+    existing = {r["name"] for r in run("PRAGMA table_info(jobs)", fetch="all")}
+    for name, ddl in (
+        ("characters", "TEXT"),
+        ("scenes", "TEXT"),
+        ("options", "TEXT"),
+        ("done_clips", "INTEGER DEFAULT 0"),
+        ("total_clips", "INTEGER DEFAULT 0"),
+        ("stage", "TEXT"),
+    ):
+        if name not in existing:
+            run(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
 
 
 init_db()
@@ -114,19 +132,57 @@ def api_status():
 @app.post("/api/jobs")
 def api_create_job():
     data = request.get_json(silent=True) or {}
-    scene = (data.get("scene") or "").strip()
-    dialogue = (data.get("dialogue") or "").strip()
     quality = data.get("quality") or "fast"
+    characters = (data.get("characters") or "").strip()
 
-    if len(scene) < 5:
-        return jsonify(error="Eleza tukio (angalau herufi 5)."), 400
-    if len(scene) > MAX_SCENE or len(dialogue) > MAX_DIALOGUE:
-        return jsonify(
-            error=f"Maelezo ni marefu mno (tukio hadi {MAX_SCENE}, "
-                  f"mazungumzo hadi {MAX_DIALOGUE})."
-        ), 400
+    # Msaada wa toleo la zamani: scene + dialogue moja.
+    raw_scenes = data.get("scenes")
+    if raw_scenes is None:
+        raw_scenes = [{
+            "scene": data.get("scene") or "",
+            "dialogue": data.get("dialogue") or "",
+        }]
+    if not isinstance(raw_scenes, list):
+        return jsonify(error="Scenes si sahihi."), 400
+
+    scenes = []
+    for item in raw_scenes:
+        if not isinstance(item, dict):
+            return jsonify(error="Scenes si sahihi."), 400
+        scene = (item.get("scene") or "").strip()
+        dialogue = (item.get("dialogue") or "").strip()
+        if not scene and not dialogue:
+            continue  # ruka scene tupu
+        if len(scene) < 5:
+            return jsonify(
+                error=f"Scene {len(scenes) + 1}: eleza tukio (angalau herufi 5)."
+            ), 400
+        if len(scene) > MAX_SCENE or len(dialogue) > MAX_DIALOGUE:
+            return jsonify(
+                error=f"Scene {len(scenes) + 1} ni ndefu mno "
+                      f"(tukio hadi {MAX_SCENE}, mazungumzo hadi {MAX_DIALOGUE})."
+            ), 400
+        scenes.append({"scene": scene, "dialogue": dialogue})
+
+    if not scenes:
+        return jsonify(error="Andika angalau scene moja."), 400
+    if len(scenes) > MAX_SCENES:
+        return jsonify(error=f"Scenes zisizidi {MAX_SCENES}."), 400
+    if len(characters) > MAX_CHARACTERS:
+        return jsonify(error=f"Maelezo ya wahusika yasizidi {MAX_CHARACTERS}."), 400
     if quality not in QUALITIES:
         return jsonify(error="Ubora haujulikani."), 400
+
+    lang = data.get("lang") or "sw"
+    voice = data.get("voice") or "tts"
+    try:
+        length = int(data.get("length") or 2)
+    except (TypeError, ValueError):
+        length = 2
+    chain = bool(data.get("chain", True))
+    if lang not in LANGS or voice not in VOICES or length not in LENGTHS:
+        return jsonify(error="Chaguo si sahihi."), 400
+    options = {"lang": lang, "voice": voice, "length": length, "chain": chain}
 
     expire_stale()
     count = run(
@@ -138,9 +194,14 @@ def api_create_job():
 
     job_id = uuid.uuid4().hex[:12]
     run(
-        """INSERT INTO jobs (id, created, status, scene, dialogue, quality)
-           VALUES (?,?,?,?,?,?)""",
-        (job_id, time.time(), "queued", scene, dialogue, quality),
+        """INSERT INTO jobs (id, created, status, scene, dialogue, quality,
+                             characters, scenes, options, done_clips,
+                             total_clips, stage)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (job_id, time.time(), "queued", scenes[0]["scene"],
+         scenes[0]["dialogue"], quality, characters,
+         json.dumps(scenes, ensure_ascii=False),
+         json.dumps(options), 0, len(scenes), "queued"),
     )
     return jsonify(id=job_id)
 
@@ -168,6 +229,9 @@ def api_get_job(job_id):
         status=row["status"],
         ahead=ahead,
         error=row["error"],
+        done_clips=row["done_clips"] or 0,
+        total_clips=row["total_clips"] or 1,
+        stage=row["stage"],
         video=f"/videos/{row['id']}.mp4" if row["status"] == "done" else None,
         worker_online=worker_online(),
     )
@@ -267,10 +331,42 @@ def worker_next():
 
     if not row:
         return "", 204
+    try:
+        scenes = json.loads(row["scenes"]) if row["scenes"] else None
+    except ValueError:
+        scenes = None
+    if not scenes:
+        scenes = [{"scene": row["scene"], "dialogue": row["dialogue"] or ""}]
+    try:
+        options = json.loads(row["options"]) if row["options"] else {}
+    except ValueError:
+        options = {}
     return jsonify(
         id=row["id"], scene=row["scene"],
-        dialogue=row["dialogue"], quality=row["quality"]
+        dialogue=row["dialogue"], quality=row["quality"],
+        characters=row["characters"] or "", scenes=scenes, options=options,
     )
+
+
+@app.post("/api/worker/progress/<job_id>")
+def worker_progress(job_id):
+    check_worker()
+    touch_worker()
+    if not ID_RE.match(job_id):
+        abort(404)
+    body = request.get_json(silent=True) or {}
+    try:
+        done = int(body.get("done", 0))
+        total = int(body.get("total", 1))
+    except (TypeError, ValueError):
+        done, total = 0, 1
+    stage = str(body.get("stage") or "")[:60]
+    run(
+        """UPDATE jobs SET done_clips=?, total_clips=?, stage=?
+           WHERE id=? AND status='running'""",
+        (done, total, stage, job_id),
+    )
+    return jsonify(ok=True)
 
 
 @app.post("/api/worker/result/<job_id>")
