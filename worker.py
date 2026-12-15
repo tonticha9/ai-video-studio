@@ -1,11 +1,20 @@
-"""Kaggle GPU worker wa AI Video Studio (toleo la kasi v2: self-test + ngazi za fallback)."""
+"""Kaggle GPU worker wa AI Video Studio v3.
+
+Uwezo mpya: scenes nyingi -> clips -> video moja (ffmpeg), tafsiri Kiswahili -> Kiingereza,
+sauti ya Kiswahili (TTS) juu ya video, picha ya mwisho ya clip inakuwa mwanzo wa inayofuata,
+chaguo za ubora (fast / balanced / high), na ngazi za fallback za GPU.
+"""
 import gc
+import json
 import os
+import re
+import shutil
 import subprocess
 import tempfile
 import threading
 import time
 import traceback
+import wave
 
 import requests
 
@@ -13,63 +22,302 @@ RENDER_URL = os.environ["RENDER_URL"].rstrip("/")
 TOKEN = os.environ["WORKER_TOKEN"]
 MOCK = os.environ.get("MOCK") == "1"
 EXPAND = os.environ.get("EXPAND_PROMPTS") == "1"
+TRANSLATE = os.environ.get("TRANSLATE", "1") == "1"
 HEAD = {"X-Worker-Token": TOKEN}
 
-# --- Mipangilio ---
-# STRATEGY:
-#   auto       = jaribu kwa mpangilio: gpu2_4bit -> gpu2_none -> offload
-#   gpu2_4bit  = fp16, text encoder 4-bit, model zimegawanywa GPU 2
-#   gpu2_none  = fp16, text encoder kamili (inaweza kukaa cpu), model nyingine GPU 2
-#   offload    = njia ya zamani (bf16 + sequential offload), polepole lakini imara
+# STRATEGY: auto | gpu2_4bit | gpu2_none | offload   (angalia maelezo kwenye README)
 STRATEGY = os.environ.get("STRATEGY", "auto")
-# DTYPE ya njia za gpu2: fp16 (haraka kwenye T4) au bf16
 DTYPE = os.environ.get("DTYPE", "fp16")
+STEPS = int(os.environ.get("STEPS", "10"))
 
 MODEL_ID = "kandinskylab/Kandinsky-6.0-Lite-distill-5s-Diffusers"
-QUALITY = {"fast": dict(height=224, width=384, num_frames=49)}
+TRANSLATE_ID = "facebook/nllb-200-distilled-600M"
+TTS_ID = "facebook/mms-tts-swh"
+
+FPS = 24
+# Ukubwa lazima uwe kigawe cha 32. frames = 4k+1.
+RESOLUTION = {
+    "fast": (224, 384),
+    "balanced": (320, 576),
+    "high": (480, 832),
+}
+FRAMES = {2: 49, 4: 97}
+PITCH = [1.0, 0.85, 1.15, 0.75]  # sauti tofauti kwa wahusika tofauti
 
 pipe = None
 ACTIVE_STRATEGY = None
 
 
 class JobCancelled(Exception):
-    """Hali maalum inayoonyesha mtumiaji ameghairi job."""
+    """Mtumiaji ameghairi job."""
 
 
+# ----------------------------------------------------------------------------
+# Mawasiliano na Render
+# ----------------------------------------------------------------------------
 def job_is_cancelled(job_id):
-    """Angalia status ya job kutoka Render."""
     try:
-        response = requests.get(
-            f"{RENDER_URL}/api/jobs/{job_id}",
-            timeout=15,
-        )
+        response = requests.get(f"{RENDER_URL}/api/jobs/{job_id}", timeout=15)
         if response.status_code == 404:
             return True
         response.raise_for_status()
         return response.json().get("status") == "cancelled"
     except requests.RequestException as exc:
-        # Usighairi kimakosa endapo mtandao umekatika kwa muda.
         print("Imeshindikana kuangalia cancellation:", exc, flush=True)
         return False
 
 
-def build_prompt(scene, dialogue):
-    prompt = (
-        f"cinematic shot: {scene.strip().rstrip('.')}. "
-        "Photorealistic, natural lighting, steady camera."
-    )
-    if dialogue.strip():
-        prompt += (
-            f" Audio: {dialogue.strip().rstrip('.')}, "
-            "with natural ambient sounds."
+def report_progress(job_id, done, total, stage):
+    try:
+        requests.post(
+            f"{RENDER_URL}/api/worker/progress/{job_id}",
+            headers=HEAD,
+            json={"done": done, "total": total, "stage": stage},
+            timeout=15,
         )
-    else:
-        prompt += " Audio: natural ambient sounds."
-    return prompt + " No text or logos."
+    except requests.RequestException:
+        pass
 
 
 # ----------------------------------------------------------------------------
-# Kupakia model
+# Tafsiri (Kiswahili -> Kiingereza) na sauti (Kiswahili TTS)
+# ----------------------------------------------------------------------------
+_tr = {"tok": None, "model": None, "failed": False, "cache": {}}
+
+
+def translate_to_english(text):
+    text = (text or "").strip()
+    if not text or MOCK or not TRANSLATE or _tr["failed"]:
+        return text
+    if text in _tr["cache"]:
+        return _tr["cache"][text]
+    try:
+        if _tr["model"] is None:
+            from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+
+            print("Napakia model ya tafsiri...", flush=True)
+            _tr["tok"] = AutoTokenizer.from_pretrained(TRANSLATE_ID, src_lang="swh_Latn")
+            _tr["model"] = AutoModelForSeq2SeqLM.from_pretrained(TRANSLATE_ID).eval()
+        tok, model = _tr["tok"], _tr["model"]
+        inputs = tok(text, return_tensors="pt", truncation=True, max_length=256)
+        out = model.generate(
+            **inputs,
+            forced_bos_token_id=tok.convert_tokens_to_ids("eng_Latn"),
+            max_new_tokens=256,
+            num_beams=4,
+        )
+        result = tok.batch_decode(out, skip_special_tokens=True)[0].strip()
+        print(f"Tafsiri: {text!r} -> {result!r}", flush=True)
+        _tr["cache"][text] = result or text
+        return _tr["cache"][text]
+    except Exception:
+        traceback.print_exc()
+        print("Tafsiri imeshindikana; natumia maandishi ya awali.", flush=True)
+        _tr["failed"] = True
+        return text
+
+
+_tts = {"tok": None, "model": None, "failed": False}
+
+
+def _write_wav(path, samples, rate):
+    import numpy as np
+
+    data = np.clip(np.asarray(samples, dtype="float32"), -1.0, 1.0)
+    pcm = (data * 32767).astype("<i2")
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm.tobytes())
+
+
+def _read_wav(path):
+    import numpy as np
+
+    with wave.open(path, "rb") as w:
+        rate = w.getframerate()
+        raw = w.readframes(w.getnframes())
+    return np.frombuffer(raw, dtype="<i2").astype("float32") / 32767.0, rate
+
+
+def _tts_line(text, wav_path):
+    """Tengeneza sauti ya mstari mmoja (Kiswahili). Rudisha sampling rate."""
+    if MOCK:
+        rate = 16000
+        import numpy as np
+
+        seconds = max(0.6, min(4.0, 0.06 * len(text)))
+        t = np.linspace(0, seconds, int(rate * seconds), endpoint=False)
+        _write_wav(wav_path, 0.3 * np.sin(2 * np.pi * 220 * t), rate)
+        return rate
+
+    import torch
+    from transformers import AutoTokenizer, VitsModel
+
+    if _tts["model"] is None:
+        print("Napakia model ya sauti ya Kiswahili...", flush=True)
+        _tts["tok"] = AutoTokenizer.from_pretrained(TTS_ID)
+        _tts["model"] = VitsModel.from_pretrained(TTS_ID).eval()
+    tok, model = _tts["tok"], _tts["model"]
+    inputs = tok(text.lower(), return_tensors="pt")
+    with torch.no_grad():
+        wave_out = model(**inputs).waveform[0].cpu().numpy()
+    rate = int(model.config.sampling_rate)
+    _write_wav(wav_path, wave_out, rate)
+    return rate
+
+
+def _shift_pitch(src, dst, rate, factor):
+    if abs(factor - 1.0) < 0.01:
+        shutil.copy(src, dst)
+        return
+    run_ffmpeg([
+        "-i", src,
+        "-af", f"asetrate={int(rate * factor)},aresample={rate},atempo={1 / factor:.4f}",
+        dst,
+    ])
+
+
+def parse_dialogue(text):
+    """'Simba: Habari?\\nChura: Nzuri!' -> [('Simba','Habari?'),('Chura','Nzuri!')]"""
+    lines = []
+    for raw in re.split(r"[\n;]+", text or ""):
+        raw = raw.strip()
+        if not raw:
+            continue
+        match = re.match(r"^([^:]{1,30}):\s*(.+)$", raw)
+        if match:
+            lines.append((match.group(1).strip().lower(), match.group(2).strip()))
+        else:
+            lines.append(("", raw))
+    return lines
+
+
+def make_voice(dialogue, speakers, out_wav, workdir):
+    """Tengeneza faili moja ya sauti kwa mazungumzo ya scene. Rudisha sekunde au None."""
+    if _tts["failed"]:
+        return None
+    lines = parse_dialogue(dialogue)
+    if not lines:
+        return None
+    try:
+        import numpy as np
+
+        pieces, rate_final = [], None
+        for index, (name, spoken) in enumerate(lines):
+            spoken = re.sub(r"[\"'“”‘’*_]", "", spoken)
+            if not spoken.strip():
+                continue
+            if name not in speakers:
+                speakers[name] = len(speakers)
+            factor = PITCH[speakers[name] % len(PITCH)]
+            raw_wav = os.path.join(workdir, f"line{index}_raw.wav")
+            shifted = os.path.join(workdir, f"line{index}.wav")
+            rate = _tts_line(spoken, raw_wav)
+            _shift_pitch(raw_wav, shifted, rate, factor)
+            samples, rate_final = _read_wav(shifted)
+            pieces.append(samples)
+            pieces.append(np.zeros(int(0.25 * rate_final), dtype="float32"))
+        if not pieces:
+            return None
+        combined = np.concatenate(pieces)
+        _write_wav(out_wav, combined, rate_final)
+        return len(combined) / float(rate_final)
+    except Exception:
+        traceback.print_exc()
+        print("Sauti ya Kiswahili imeshindikana; naendelea bila hiyo.", flush=True)
+        _tts["failed"] = True
+        return None
+
+
+# ----------------------------------------------------------------------------
+# ffmpeg
+# ----------------------------------------------------------------------------
+def ffmpeg_bin():
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    import imageio_ffmpeg
+
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def run_ffmpeg(args):
+    cmd = [ffmpeg_bin(), "-y", "-v", "error"] + args
+    subprocess.run(cmd, check=True)
+
+
+def wav_seconds(path):
+    with wave.open(path, "rb") as w:
+        return w.getnframes() / float(w.getframerate())
+
+
+def finalize_clip(raw_mp4, voice_wav, voice_seconds, clip_seconds, out_mp4):
+    """Sanifisha clip (24fps, aac 44.1k stereo) na changanya sauti ya Kiswahili ikiwepo."""
+    if voice_wav:
+        extra = max(0.0, voice_seconds + 0.4 - clip_seconds)
+        total = clip_seconds + extra
+        vf = f"tpad=stop_mode=clone:stop_duration={extra:.2f}," if extra > 0 else ""
+        graph = (
+            f"[0:v]{vf}fps={FPS},format=yuv420p[v];"
+            "[0:a]aresample=44100,volume=0.7[a0];"
+            "[1:a]aresample=44100,volume=2.0[a1];"
+            "[a0][a1]amix=inputs=2:duration=longest:dropout_transition=0[a]"
+        )
+        run_ffmpeg([
+            "-i", raw_mp4, "-i", voice_wav,
+            "-filter_complex", graph,
+            "-map", "[v]", "-map", "[a]", "-t", f"{total:.2f}",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2", out_mp4,
+        ])
+    else:
+        run_ffmpeg([
+            "-i", raw_mp4,
+            "-vf", f"fps={FPS},format=yuv420p",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2", out_mp4,
+        ])
+
+
+def concat_clips(paths, out_mp4, workdir):
+    if len(paths) == 1:
+        shutil.copy(paths[0], out_mp4)
+        return
+    list_file = os.path.join(workdir, "list.txt")
+    with open(list_file, "w", encoding="utf-8") as handle:
+        for path in paths:
+            handle.write(f"file '{path}'\n")
+    run_ffmpeg([
+        "-f", "concat", "-safe", "0", "-i", list_file,
+        "-c", "copy", "-movflags", "+faststart", out_mp4,
+    ])
+
+
+# ----------------------------------------------------------------------------
+# Prompt
+# ----------------------------------------------------------------------------
+def build_prompt(characters, scene, dialogue, voice_mode):
+    parts = ["cinematic shot:"]
+    if characters:
+        parts.append(characters.strip().rstrip(".") + ".")
+    parts.append(scene.strip().rstrip(".") + ".")
+    parts.append("Photorealistic, natural lighting, steady camera.")
+    if voice_mode == "model" and dialogue.strip():
+        parts.append(
+            f"Audio: {dialogue.strip().rstrip('.')}, with natural ambient sounds."
+        )
+    elif voice_mode == "model":
+        parts.append("Audio: natural ambient sounds.")
+    else:
+        parts.append("Audio: natural ambient sounds only. No speech or dialogue.")
+    parts.append("No text or logos.")
+    return " ".join(parts)
+
+
+# ----------------------------------------------------------------------------
+# Kupakia model ya video
 # ----------------------------------------------------------------------------
 def _enable_vae_tiling(p):
     try:
@@ -85,21 +333,16 @@ def _enable_vae_tiling(p):
 
 
 def _load_offload():
-    """Njia ya zamani: bf16 + sequential offload (polepole, lakini inafanya kazi)."""
     import torch
     from diffusers import Kandinsky6TI2VAPipeline
 
-    p = Kandinsky6TI2VAPipeline.from_pretrained(
-        MODEL_ID,
-        torch_dtype=torch.bfloat16,
-    )
+    p = Kandinsky6TI2VAPipeline.from_pretrained(MODEL_ID, torch_dtype=torch.bfloat16)
     p.enable_sequential_cpu_offload()
     _enable_vae_tiling(p)
     return p
 
 
 def _load_gpu2(text_quant):
-    """Njia ya haraka: fp16, model zimegawanywa GPU 2."""
     import torch
     from diffusers import Kandinsky6TI2VAPipeline
 
@@ -119,7 +362,6 @@ def _load_gpu2(text_quant):
         else:
             backend = "bitsandbytes_8bit"
             quant_kwargs = dict(load_in_8bit=True)
-
         kwargs["quantization_config"] = PipelineQuantizationConfig(
             quant_backend=backend,
             quant_kwargs=quant_kwargs,
@@ -129,7 +371,6 @@ def _load_gpu2(text_quant):
     n_gpu = torch.cuda.device_count()
     kwargs["device_map"] = "balanced"
     kwargs["max_memory"] = {i: "13GiB" for i in range(n_gpu)}
-
     p = Kandinsky6TI2VAPipeline.from_pretrained(MODEL_ID, **kwargs)
     print("Mgawanyo wa vifaa:", getattr(p, "hf_device_map", "haijulikani"), flush=True)
     _enable_vae_tiling(p)
@@ -145,7 +386,6 @@ def _build(name):
 
 
 def _selftest(p):
-    """Jaribio fupi (hatua 2, fremu 9) ili kugundua makosa kabla ya kazi halisi."""
     import torch
 
     started = time.time()
@@ -204,8 +444,7 @@ def load_pipe():
             pipe = candidate
             ACTIVE_STRATEGY = name
             print(
-                f"Modeli imepakiwa (strategy={name}, "
-                f"sekunde {round(time.time() - started)}).",
+                f"Modeli imepakiwa (strategy={name}, sekunde {round(time.time() - started)}).",
                 flush=True,
             )
             return
@@ -214,12 +453,10 @@ def load_pipe():
             print(f"{name} imeshindikana; naendelea na inayofuata.", flush=True)
             candidate = None
             _free_gpu()
-
     raise RuntimeError("Hakuna strategy iliyofanya kazi.")
 
 
 def fallback_to_offload():
-    """gpu2 ikishindwa wakati wa kazi, rudi kwenye njia ya zamani."""
     global pipe, ACTIVE_STRATEGY
     print("Hitilafu kwenye gpu2; napakia upya kwa offload...", flush=True)
     _free_gpu()
@@ -228,106 +465,183 @@ def fallback_to_offload():
 
 
 # ----------------------------------------------------------------------------
-# Kutengeneza video
+# Kutengeneza clip moja
 # ----------------------------------------------------------------------------
-def generate(job, output_path):
-    config = QUALITY.get(job["quality"], QUALITY["fast"])
-    prompt = build_prompt(job["scene"], job["dialogue"])
-    print("Prompt:", prompt, flush=True)
+def _to_pil(frame):
+    from PIL import Image
+    import numpy as np
 
-    if job_is_cancelled(job["id"]):
+    if isinstance(frame, Image.Image):
+        return frame
+    arr = np.asarray(frame)
+    if arr.dtype != np.uint8:
+        arr = (np.clip(arr, 0, 1) * 255).astype("uint8") if arr.max() <= 1.0 else arr.astype("uint8")
+    return Image.fromarray(arr)
+
+
+def generate_clip(job_id, prompt, quality, length, image, raw_mp4, label):
+    """Tengeneza clip moja kwenye raw_mp4. Rudisha fremu ya mwisho (PIL) au None."""
+    height, width = RESOLUTION.get(quality, RESOLUTION["fast"])
+    num_frames = FRAMES.get(length, 49)
+    print(f"[{label}] Prompt: {prompt}", flush=True)
+
+    if job_is_cancelled(job_id):
         raise JobCancelled()
 
     if MOCK:
-        # MOCK pia huangalia cancellation mara kwa mara.
-        for _ in range(12):
-            if job_is_cancelled(job["id"]):
+        for _ in range(4):
+            if job_is_cancelled(job_id):
                 raise JobCancelled()
-            time.sleep(0.5)
-
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-v", "error",
-                "-f", "lavfi", "-i",
-                "testsrc=duration=2:size=384x224:rate=24",
-                "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
-                "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-shortest", output_path,
-            ],
-            check=True,
-        )
-        return
+            time.sleep(0.25)
+        seconds = num_frames / FPS
+        run_ffmpeg([
+            "-f", "lavfi", "-i", f"testsrc=duration={seconds}:size={width}x{height}:rate={FPS}",
+            "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", raw_mp4,
+        ])
+        return None
 
     import torch
     from diffusers.utils import encode_video
 
     def cancellation_callback(_pipeline, step_index, _timestep, callback_kwargs):
-        print(f"  hatua {step_index + 1}/10", flush=True)
-        if job_is_cancelled(job["id"]):
+        print(f"  [{label}] hatua {step_index + 1}/{STEPS}", flush=True)
+        if job_is_cancelled(job_id):
             raise JobCancelled()
         return callback_kwargs
 
-    t_start = time.time()
-    output = pipe(
+    kwargs = dict(
         prompt=prompt,
-        num_inference_steps=10,
+        num_inference_steps=STEPS,
         guidance_scale=1.0,
         expand_prompts=EXPAND,
         callback_on_step_end=cancellation_callback,
-        **config,
+        height=height,
+        width=width,
+        num_frames=num_frames,
     )
+    if image is not None:
+        kwargs["image"] = image
+
+    t_start = time.time()
+    output = pipe(**kwargs)
     t_gen = time.time()
-    print(
-        f"Generation ({ACTIVE_STRATEGY}): sekunde {round(t_gen - t_start)}",
-        flush=True,
-    )
+    print(f"[{label}] Generation ({ACTIVE_STRATEGY}): sekunde {round(t_gen - t_start)}", flush=True)
 
-    if job_is_cancelled(job["id"]):
-        del output
-        torch.cuda.empty_cache()
-        raise JobCancelled()
-
+    frames = output.frames[0]
     audio = output.audio[0][None]
     if hasattr(audio, "float"):
         audio = audio.float().cpu()
-
     encode_video(
-        output.frames[0],
-        fps=24,
-        output_path=output_path,
+        frames,
+        fps=FPS,
+        output_path=raw_mp4,
         audio=audio,
         audio_sample_rate=pipe.audio_sample_rate,
     )
-    print(f"Encode mp4: sekunde {round(time.time() - t_gen)}", flush=True)
-    del output
+    last = _to_pil(frames[-1]).copy()
+    del output, frames
     torch.cuda.empty_cache()
+    return last
 
 
-def generate_with_fallback(job, output_path):
-    """Kosa lolote kwenye gpu2: badilisha kwenda offload na ujaribu tena mara moja."""
+def run_clip(job_id, prompt, quality, length, image, raw_mp4, label):
+    """Kosa la gpu2: rudi offload (clip hii tu hurudiwa). OOM kwenye ubora wa juu: eleza wazi."""
     if MOCK:
-        return generate(job, output_path)
+        return generate_clip(job_id, prompt, quality, length, image, raw_mp4, label)
+    import torch
 
     try:
-        return generate(job, output_path)
+        return generate_clip(job_id, prompt, quality, length, image, raw_mp4, label)
     except JobCancelled:
         raise
+    except torch.cuda.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        if quality != "fast":
+            raise RuntimeError(
+                "GPU inaishiwa memory kwa ubora huu. Chagua ubora wa chini (Wastani au Haraka)."
+            )
+        if ACTIVE_STRATEGY == "offload":
+            raise
+        traceback.print_exc()
+        fallback_to_offload()
+        return generate_clip(job_id, prompt, quality, length, image, raw_mp4, label)
     except Exception:
         if ACTIVE_STRATEGY == "offload":
             raise
         traceback.print_exc()
         fallback_to_offload()
-        return generate(job, output_path)
+        return generate_clip(job_id, prompt, quality, length, image, raw_mp4, label)
+
+
+# ----------------------------------------------------------------------------
+# Kazi nzima (scenes nyingi)
+# ----------------------------------------------------------------------------
+def process_job(job, output_path):
+    job_id = job["id"]
+    scenes = job.get("scenes") or [
+        {"scene": job.get("scene", ""), "dialogue": job.get("dialogue", "")}
+    ]
+    options = job.get("options") or {}
+    lang = options.get("lang", "sw")
+    voice_mode = options.get("voice", "tts")
+    if lang != "sw" and voice_mode == "tts":
+        voice_mode = "model"  # TTS yetu ni ya Kiswahili tu
+    length = int(options.get("length", 2))
+    chain = bool(options.get("chain", True))
+    quality = job.get("quality", "fast")
+    total = len(scenes)
+
+    workdir = tempfile.mkdtemp(prefix=f"job_{job_id}_")
+    try:
+        report_progress(job_id, 0, total, "inatafsiri")
+        characters = job.get("characters", "")
+        characters_en = translate_to_english(characters) if lang == "sw" else characters
+
+        final_paths, speakers, last_frame = [], {}, None
+        for index, item in enumerate(scenes):
+            label = f"scene {index + 1}/{total}"
+            if job_is_cancelled(job_id):
+                raise JobCancelled()
+            report_progress(job_id, index, total, f"scene {index + 1}")
+
+            scene_text = item.get("scene", "")
+            dialogue = item.get("dialogue", "")
+            scene_en = translate_to_english(scene_text) if lang == "sw" else scene_text
+            dialogue_model = (
+                translate_to_english(dialogue) if (lang == "sw" and voice_mode == "model") else dialogue
+            )
+            prompt = build_prompt(characters_en, scene_en, dialogue_model, voice_mode)
+
+            raw_mp4 = os.path.join(workdir, f"raw_{index}.mp4")
+            image = last_frame if (chain and last_frame is not None) else None
+            last_frame = run_clip(job_id, prompt, quality, length, image, raw_mp4, label)
+
+            voice_wav, voice_seconds = None, 0.0
+            if voice_mode == "tts" and dialogue.strip():
+                report_progress(job_id, index, total, f"sauti scene {index + 1}")
+                wav_path = os.path.join(workdir, f"voice_{index}.wav")
+                seconds = make_voice(dialogue, speakers, wav_path, workdir)
+                if seconds:
+                    voice_wav, voice_seconds = wav_path, seconds
+
+            final_mp4 = os.path.join(workdir, f"clip_{index}.mp4")
+            finalize_clip(raw_mp4, voice_wav, voice_seconds, FRAMES.get(length, 49) / FPS, final_mp4)
+            final_paths.append(final_mp4)
+            report_progress(job_id, index + 1, total, f"scene {index + 1} imekamilika")
+
+        if job_is_cancelled(job_id):
+            raise JobCancelled()
+        report_progress(job_id, total, total, "naunganisha video")
+        concat_clips(final_paths, output_path, workdir)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 def heartbeat(stop_event):
     while not stop_event.is_set():
         try:
-            requests.post(
-                f"{RENDER_URL}/api/worker/ping",
-                headers=HEAD,
-                timeout=15,
-            )
+            requests.post(f"{RENDER_URL}/api/worker/ping", headers=HEAD, timeout=15)
         except requests.RequestException:
             pass
         stop_event.wait(10)
@@ -337,32 +651,19 @@ def main():
     load_pipe()
 
     stop_event = threading.Event()
-    threading.Thread(
-        target=heartbeat,
-        args=(stop_event,),
-        daemon=True,
-    ).start()
+    threading.Thread(target=heartbeat, args=(stop_event,), daemon=True).start()
 
     print("Worker anasubiri kazi...", flush=True)
 
     while True:
         try:
-            response = requests.get(
-                f"{RENDER_URL}/api/worker/next",
-                headers=HEAD,
-                timeout=60,
-            )
+            response = requests.get(f"{RENDER_URL}/api/worker/next", headers=HEAD, timeout=60)
 
             if response.status_code == 204:
                 time.sleep(4)
                 continue
             if response.status_code != 200:
-                print(
-                    "Jibu lisilotarajiwa:",
-                    response.status_code,
-                    response.text[:300],
-                    flush=True,
-                )
+                print("Jibu lisilotarajiwa:", response.status_code, response.text[:300], flush=True)
                 time.sleep(10)
                 continue
 
@@ -370,13 +671,11 @@ def main():
             job_id = job["id"]
             print("Kazi mpya:", job_id, flush=True)
 
-            output_path = os.path.join(
-                tempfile.gettempdir(), f"{job_id}.mp4"
-            )
+            output_path = os.path.join(tempfile.gettempdir(), f"{job_id}.mp4")
             started = time.time()
 
             try:
-                generate_with_fallback(job, output_path)
+                process_job(job, output_path)
 
                 if job_is_cancelled(job_id):
                     raise JobCancelled()
@@ -386,27 +685,17 @@ def main():
                         f"{RENDER_URL}/api/worker/result/{job_id}",
                         headers=HEAD,
                         files={"video": video_file},
-                        timeout=180,
+                        timeout=300,
                     )
 
                 if upload.status_code == 409:
-                    print(
-                        f"Job {job_id} imeghairiwa; upload imekataliwa.",
-                        flush=True,
-                    )
+                    print(f"Job {job_id} imeghairiwa; upload imekataliwa.", flush=True)
                 else:
                     upload.raise_for_status()
-                    print(
-                        f"Imekamilika kwa sekunde "
-                        f"{round(time.time() - started)}",
-                        flush=True,
-                    )
+                    print(f"Imekamilika kwa sekunde {round(time.time() - started)}", flush=True)
 
             except JobCancelled:
-                print(
-                    f"Kazi {job_id} imeghairiwa na mtumiaji.",
-                    flush=True,
-                )
+                print(f"Kazi {job_id} imeghairiwa na mtumiaji.", flush=True)
 
             except Exception as exc:
                 traceback.print_exc()
@@ -414,9 +703,7 @@ def main():
                     requests.post(
                         f"{RENDER_URL}/api/worker/fail/{job_id}",
                         headers=HEAD,
-                        json={
-                            "error": f"{type(exc).__name__}: {str(exc)[:200]}"
-                        },
+                        json={"error": f"{type(exc).__name__}: {str(exc)[:200]}"},
                         timeout=30,
                     )
                 except requests.RequestException:
