@@ -254,10 +254,71 @@ button.mini {
   transition:width .4s;
 }
 
+
+.tabs { display:flex; gap:8px; margin-bottom:6px; }
+.tab {
+  flex:1; margin:0; padding:10px 8px; font-size:.85rem;
+  background:#1b2029; color:var(--muted); border:1px solid var(--line); font-weight:600;
+}
+.tab.on { background:var(--accent); color:#111; border-color:var(--accent); }
+.drop {
+  border:1px dashed var(--line); border-radius:12px; padding:12px;
+  display:flex; gap:12px; align-items:center; margin-top:6px; background:#141821;
+}
+.drop img { width:72px; height:72px; object-fit:cover; border-radius:10px; }
+.drop .hint { color:var(--muted); font-size:.8rem; flex:1; }
+.drop button { width:auto; margin:0; padding:8px 12px; font-size:.8rem; }
+.durrow { display:flex; gap:8px; align-items:center; }
+.durrow input[type=number] {
+  width:90px; background:#0f131a; color:inherit; border:1px solid var(--line);
+  border-radius:10px; padding:10px; font-size:1rem;
+}
+details.opt { margin-top:12px; }
+details.opt summary { color:var(--muted); cursor:pointer; font-size:.85rem; }
+.box {
+  border:1px solid var(--line); border-radius:12px; padding:12px; margin-top:12px;
+  background:#141821; font-size:.9rem;
+}
+.box.warn { border-color:#b8860b; }
+.q { margin-top:12px; }
+.q p { margin:0 0 6px; font-size:.9rem; }
+.qopts { display:flex; flex-wrap:wrap; gap:8px; }
+.qopt {
+  width:auto; margin:0; padding:7px 12px; font-size:.8rem; font-weight:500;
+  background:#1b2029; color:var(--text, #e8eaf0); border:1px solid var(--line);
+}
+.qopt.on { border-color:var(--accent); color:var(--accent); }
+.q input[type=text] {
+  width:100%; margin-top:8px; background:#0f131a; color:inherit;
+  border:1px solid var(--line); border-radius:10px; padding:9px; font-size:.9rem;
+}
+.ringwrap { display:flex; flex-direction:column; align-items:center; margin:8px 0; }
+.ring { width:150px; height:150px; }
+.ring .bgc { fill:none; stroke:var(--line); stroke-width:10; }
+.ring .fgc {
+  fill:none; stroke:var(--accent); stroke-width:10; stroke-linecap:round;
+  transition:stroke-dashoffset .5s; transform:rotate(-90deg); transform-origin:60px 60px;
+}
+.ring text { fill:currentColor; font-size:26px; font-weight:700; text-anchor:middle; }
+.eta { color:var(--muted); font-size:.85rem; margin-top:4px; text-align:center; }
+.feed {
+  max-height:190px; overflow-y:auto; border:1px solid var(--line); border-radius:12px;
+  padding:8px 10px; margin-top:10px; background:#10141b; font-size:.8rem; color:var(--muted);
+}
+.feed div { padding:3px 0; border-bottom:1px solid #1b2029; }
+.feed div:last-child { color:#e8eaf0; border-bottom:none; }
+.banner {
+  background:#12301f; border:1px solid #1f6b3d; color:#8be0ac;
+  border-radius:12px; padding:10px 12px; margin-top:12px; font-size:.9rem;
+}
+.part { margin-top:10px; border:1px solid var(--line); border-radius:12px; padding:10px; background:#141821; }
+.part h4 { margin:0 0 6px; font-size:.85rem; }
+.part video { width:100%; border-radius:10px; }
+button.sec { background:#2a2f3a; color:#e8eaf0; }
+
 </style>
 </head>
 <body>
-
 <div class="wrap">
 
 <header>
@@ -265,379 +326,464 @@ button.mini {
   <span id="pill" class="pill">inaangalia…</span>
 </header>
 
-<p class="sub">
-Eleza wahusika mara moja, kisha andika scenes. Kila scene inakuwa clip, zote zinaunganishwa kuwa video moja.
-</p>
+<!-- HATUA 1: WAZO -->
+<section id="s1" class="card">
+  <div class="tabs">
+    <button type="button" class="tab on" id="tabT">📝 Maandishi → Video</button>
+    <button type="button" class="tab" id="tabI">🖼 Picha → Video</button>
+  </div>
 
-<div class="card">
+  <label id="imgLabel">Picha ya rejea ya mhusika (hiari)</label>
+  <div class="drop">
+    <img id="prev" class="hidden" alt="">
+    <div class="hint" id="imgHint">Chagua picha, au bandika (paste). Itatumika kama fremu ya kwanza ya video.</div>
+    <button type="button" id="pick" class="sec">Chagua</button>
+    <button type="button" id="rmImg" class="sec hidden">Ondoa</button>
+    <input type="file" id="file" accept="image/*" class="hidden">
+  </div>
 
-  <label for="characters">
-    Wahusika (eleza sura yao kwa undani, itatumika kwenye kila scene)
-  </label>
-  <textarea
-    id="characters"
-    maxlength="600"
-    placeholder="Mfano: Simba mkubwa mwenye manyoya ya dhahabu na kovu jichoni, amevaa shati la bluu. Chura mdogo wa kijani mwenye shati la njano."
-  ></textarea>
+  <label for="idea" id="ideaLabel">Wazo / script yako</label>
+  <textarea id="idea" maxlength="4000" style="min-height:130px"
+    placeholder="Andika kwa Kiswahili au Kiingereza, hata kwa maneno mafupi au yenye makosa. Mfano: simba na chura wanakutana kijijini wanasalimiana kisha wanaenda sokoni"></textarea>
 
-  <div id="scenes"></div>
+  <label for="chars">Wahusika (hiari, eleza sura yao)</label>
+  <textarea id="chars" maxlength="600" placeholder="Mfano: Simba mkubwa wa dhahabu mwenye shati la bluu. Chura mdogo wa kijani."></textarea>
 
+  <label for="dur">Muda wa video (sekunde)</label>
+  <div class="durrow">
+    <input type="number" id="dur" min="2" max="120" value="10" inputmode="numeric">
+    <div class="chips" id="durChips" style="margin:0"></div>
+  </div>
+  <div class="est" id="durHint"></div>
+
+  <details class="opt">
+    <summary>Mipangilio zaidi</summary>
+    <div class="opts" style="margin-top:8px">
+      <div><label for="lang">Lugha ya maelezo</label>
+        <select id="lang"><option value="sw">Kiswahili</option><option value="en">English</option></select></div>
+      <div><label for="voice">Sauti ya mazungumzo</label>
+        <select id="voice"><option value="tts">Kiswahili (sauti ya kibinadamu)</option><option value="model">Sauti ya model (Kiingereza)</option></select></div>
+      <div><label for="quality">Ubora</label>
+        <select id="quality"><option value="fast">Haraka (224x384)</option><option value="balanced">Wastani (320x576)</option><option value="high">Juu (480x832)</option></select></div>
+      <div><label for="length">Urefu wa kila scene</label>
+        <select id="length"><option value="2">Sekunde 2</option><option value="4">Sekunde 4</option></select></div>
+    </div>
+    <label class="chk"><input type="checkbox" id="chain" checked>
+      <span>Endeleza scene kwa mfululizo (fremu ya mwisho inakuwa mwanzo wa inayofuata, husaidia wahusika kufanana)</span></label>
+  </details>
+
+  <button id="analyze">Changanua wazo langu</button>
+  <div id="e1" class="err hidden"></div>
+  <div class="chips" id="chips"></div>
+</section>
+
+<!-- HATUA 2: MPANGO -->
+<section id="s2" class="card hidden">
+  <div class="box"><b>Nimeelewa hivi:</b><div id="understand" style="margin-top:6px"></div></div>
+  <div class="box warn hidden" id="planNote"></div>
+  <div class="est" id="planStats"></div>
+
+  <div id="questions"></div>
+
+  <label for="feedback">Mapendekezo hayanifai? Andika unachotaka hasa</label>
+  <textarea id="feedback" maxlength="1000" placeholder="Mfano: nataka iishe kwa furaha, na simba awe na kovu jichoni"></textarea>
+  <button id="replan" class="sec">Rekebisha mpango</button>
+
+  <label for="chars2" style="margin-top:16px">Wahusika</label>
+  <textarea id="chars2" maxlength="600"></textarea>
+
+  <div id="scenes2"></div>
   <button id="addScene" class="ghost" type="button">+ Ongeza scene</button>
 
-  <div class="opts">
-    <div>
-      <label for="lang">Lugha ya maelezo</label>
-      <select id="lang">
-        <option value="sw">Kiswahili</option>
-        <option value="en">English</option>
-      </select>
-    </div>
-    <div>
-      <label for="voice">Sauti ya mazungumzo</label>
-      <select id="voice">
-        <option value="tts">Kiswahili (sauti ya kompyuta)</option>
-        <option value="model">Sauti ya model (Kiingereza)</option>
-      </select>
-    </div>
-    <div>
-      <label for="quality">Ubora</label>
-      <select id="quality">
-        <option value="fast">Haraka (224x384)</option>
-        <option value="balanced">Wastani (320x576)</option>
-        <option value="high">Juu (480x832)</option>
-      </select>
-    </div>
-    <div>
-      <label for="length">Urefu wa kila scene</label>
-      <select id="length">
-        <option value="2">Sekunde 2</option>
-        <option value="4">Sekunde 4</option>
-      </select>
-    </div>
+  <button id="start">Anza kutengeneza sehemu ya 1</button>
+  <button id="back" class="sec">← Rudi kwenye wazo</button>
+  <div id="e2" class="err hidden"></div>
+</section>
+
+<!-- HATUA 3: UTENGENEZAJI -->
+<section id="s3" class="card hidden">
+  <div id="ptitle" style="font-weight:700"></div>
+  <div class="ringwrap">
+    <svg class="ring" viewBox="0 0 120 120">
+      <circle class="bgc" cx="60" cy="60" r="52"></circle>
+      <circle class="fgc" id="fg" cx="60" cy="60" r="52" stroke-dasharray="326.73" stroke-dashoffset="326.73"></circle>
+      <text id="pct" x="60" y="69">0%</text>
+    </svg>
+    <div id="stage" class="eta"></div>
+    <div id="eta" class="eta"></div>
   </div>
+  <div class="feed" id="feed"></div>
+  <div id="banner" class="banner hidden"></div>
+  <div id="e3" class="err hidden"></div>
 
-  <label class="chk">
-    <input type="checkbox" id="chain" checked>
-    <span>Endeleza scene kwa mfululizo (fremu ya mwisho ya scene moja inakuwa mwanzo wa inayofuata, husaidia wahusika kufanana)</span>
-  </label>
+  <button id="cancel" class="cancel hidden" type="button">Ghairi sehemu hii</button>
+  <button id="next" class="hidden"></button>
+  <button id="retry" class="sec hidden">Jaribu tena sehemu hii</button>
+  <button id="merge" class="sec hidden">🔗 Unganisha vipande vyote kuwa video moja</button>
 
-  <div class="est" id="est"></div>
+  <div id="parts"></div>
+  <div id="mergedBox"></div>
+  <button id="fresh" class="ghost">+ Mradi mpya</button>
+</section>
 
-  <button id="go">
-    Tengeneza video
-  </button>
-
-  <div class="chips" id="chips"></div>
-
-</div>
-
-<div id="out" class="card hidden">
-
-  <div class="status">
-    <div id="spin" class="spin"></div>
-    <div id="msg"></div>
-  </div>
-
-  <div class="bar hidden" id="bar"><div id="barfill"></div></div>
-
-  <button id="cancel" class="cancel hidden" type="button">
-    Ghairi video
-  </button>
-
-  <video id="vid" class="hidden" controls playsinline></video>
-
-  <a id="dl" class="dl hidden" download>
-    ⬇ Pakua video
-  </a>
-
-  <div>
-    <small id="timer"></small>
-  </div>
-
-</div>
-
-<p class="sub">
-  <small>
-    Video inatengenezwa kwa GPU ya bure, kwa hiyo inachukua dakika chache (scenes nyingi = muda mrefu zaidi). Usifunge ukurasa.
-  </small>
-</p>
-
+<p class="sub"><small>Video inatengenezwa kwa GPU ya bure, kwa hiyo inachukua dakika chache. Unaweza kufunga ukurasa na kurudi; mradi wako unahifadhiwa.</small></p>
 </div>
 
 <script>
 
 const $ = id => document.getElementById(id);
-const MAX_SCENES = 12;
+const CIRC = 2 * Math.PI * 52;
+const S = { mode: "t2v", imageId: null, plan: null, projectId: null, doneSeen: {}, sig: "", timer: null };
 
-const EXAMPLES = [
-  {
-    t: "Simba na chura",
-    c: "Simba mkubwa mwenye manyoya ya dhahabu, amevaa shati la bluu. Chura mdogo wa kijani, amevaa shati la njano.",
-    scenes: [
-      { s: "Simba na chura wanakutana kijijini mchana wa jua kali na kusalimiana kwa kupungia mikono.",
-        d: "Simba: Habari yako rafiki?\nChura: Nzuri sana!" },
-      { s: "Simba na chura wanatembea pamoja kwenye njia ya udongo wakicheka.",
-        d: "Chura: Twende sokoni leo." }
-    ]
-  },
-  {
-    t: "Nyani na mtalii",
-    c: "Nyani mkubwa wa kahawia. Mtalii wa kike mwenye kofia ya majani na shati jeupe.",
-    scenes: [
-      { s: "Nyani yuko kwenye meza ya mbao kwenye kituo cha safari na anaangalia mfuko wa mtalii.", d: "" },
-      { s: "Nyani anagusa mfuko, mtalii anashtuka na kuinua mikono.",
-        d: "Mtalii: Hey! Huo ni mfuko wangu!" }
-    ]
-  },
-  {
-    t: "Chura mwenye suruali",
-    c: "Chura wa kijani wa kuchekesha mwenye suruali ya buluu.",
-    scenes: [
-      { s: "Chura anatembea mtaani asubuhi na kuongea na binadamu.", d: "Chura: Habari za asubuhi!" }
-    ]
-  }
-];
+function show(id, on) { $(id).classList.toggle("hidden", !on); }
+function err(id, msg) { $(id).textContent = msg || ""; show(id, !!msg); }
+function clipSecs() { return parseInt($("length").value, 10) === 4 ? 4.04 : 2.04; }
+function fmtTime(s) { s = Math.max(0, Math.round(s)); return s >= 60 ? Math.floor(s / 60) + " dk " + (s % 60) + " s" : s + " s"; }
 
-function sceneCount() { return $("scenes").children.length; }
-
-function renumber() {
-  [...$("scenes").children].forEach((el, i) => {
-    el.querySelector(".sn").textContent = "Scene " + (i + 1);
-    el.querySelector(".rm").classList.toggle("hidden", sceneCount() === 1);
-  });
-  $("addScene").classList.toggle("hidden", sceneCount() >= MAX_SCENES);
-  estimate();
-}
-
-function addScene(scene, dialogue) {
-  if (sceneCount() >= MAX_SCENES) return;
-  const el = document.createElement("div");
-  el.className = "scene";
-  el.innerHTML =
-    '<h3><span class="sn"></span>' +
-    '<button type="button" class="mini rm">Ondoa</button></h3>' +
-    '<label>Tukio (nani yupo wapi, anafanya nini)</label>' +
-    '<textarea class="sc" maxlength="500" placeholder="Mfano: Simba na chura wanaongea kijijini mchana."></textarea>' +
-    '<label>Mazungumzo (hiari). Andika kama: Jina: maneno</label>' +
-    '<textarea class="dlg" maxlength="300" placeholder="Simba: Habari yako rafiki?\nChura: Nzuri sana!"></textarea>';
-  el.querySelector(".sc").value = scene || "";
-  el.querySelector(".dlg").value = dialogue || "";
-  el.querySelector(".rm").onclick = () => { el.remove(); renumber(); };
-  $("scenes").appendChild(el);
-  renumber();
-}
-
-function getScenes() {
-  return [...$("scenes").children].map(el => ({
-    scene: el.querySelector(".sc").value.trim(),
-    dialogue: el.querySelector(".dlg").value.trim()
-  })).filter(x => x.scene || x.dialogue);
-}
-
-function estimate() {
-  const n = getScenes().length || sceneCount();
-  const secs = n * parseInt($("length").value, 10);
-  $("est").textContent = "Video itakuwa takriban sekunde " + secs + " (scenes " + n + ").";
-}
-
-$("addScene").onclick = () => addScene("", "");
-$("length").onchange = estimate;
-$("scenes").addEventListener("input", estimate);
-
-function loadExample(e) {
-  $("characters").value = e.c;
-  $("scenes").innerHTML = "";
-  e.scenes.forEach(x => addScene(x.s, x.d));
-}
-
-EXAMPLES.forEach(e => {
-  const b = document.createElement("button");
-  b.className = "chip";
-  b.textContent = e.t;
-  b.onclick = () => loadExample(e);
-  $("chips").appendChild(b);
-});
-
-addScene("", "");
-
-$("lang").onchange = () => {
-  // Sauti ya TTS ni ya Kiswahili tu.
-  if ($("lang").value !== "sw") $("voice").value = "model";
-};
-
-// GPU STATUS
+// ---- GPU status ----
 async function refreshPill() {
   try {
-    const r = await fetch("/api/status");
-    const j = await r.json();
+    const j = await (await fetch("/api/status")).json();
     const p = $("pill");
     p.className = "pill " + (j.worker_online ? "on" : "off");
     p.textContent = j.worker_online ? "GPU tayari" : "GPU imezimwa";
   } catch (e) {}
 }
-refreshPill();
-setInterval(refreshPill, 10000);
+refreshPill(); setInterval(refreshPill, 10000);
 
-// JOB MANAGEMENT
-let timerId = null;
-let pollId = null;
-let t0 = 0;
-let activeJobId = null;
-
-function setBusy(b) {
-  $("go").disabled = b;
-  $("cancel").classList.toggle("hidden", !b);
-  if (!b) $("bar").classList.add("hidden");
+// ---- Mode tabs ----
+function setMode(m) {
+  S.mode = m;
+  $("tabT").classList.toggle("on", m === "t2v");
+  $("tabI").classList.toggle("on", m === "i2v");
+  if (m === "i2v") {
+    $("imgLabel").textContent = "Picha (lazima)";
+    $("imgHint").textContent = "Chagua picha au bandika (paste). Video itaanza kutoka picha hii.";
+    $("ideaLabel").textContent = "Picha ifanye nini? Iseme nini?";
+    $("idea").placeholder = "Mfano: mwanamke anatabasamu, anapunga mkono kisha anasema 'Karibuni nyumbani'";
+  } else {
+    $("imgLabel").textContent = "Picha ya rejea ya mhusika (hiari)";
+    $("imgHint").textContent = "Chagua picha au bandika (paste). Itatumika kama fremu ya kwanza ya video.";
+    $("ideaLabel").textContent = "Wazo / script yako";
+    $("idea").placeholder = "Andika kwa Kiswahili au Kiingereza, hata kwa maneno mafupi au yenye makosa. Mfano: simba na chura wanakutana kijijini wanasalimiana kisha wanaenda sokoni";
+  }
 }
+$("tabT").onclick = () => setMode("t2v");
+$("tabI").onclick = () => setMode("i2v");
 
-function showMsg(text, spin, isErr) {
-  $("out").classList.remove("hidden");
-  $("msg").textContent = text;
-  $("msg").className = isErr ? "err" : "";
-  $("spin").classList.toggle("hidden", !spin);
+// ---- Duration ----
+[10, 15, 30, 60, 120].forEach(n => {
+  const b = document.createElement("button");
+  b.type = "button"; b.className = "chip"; b.textContent = n + " s";
+  b.onclick = () => { $("dur").value = n; durHint(); };
+  $("durChips").appendChild(b);
+});
+function durHint() {
+  const d = parseInt($("dur").value, 10) || 0;
+  const n = Math.max(1, Math.ceil(d / clipSecs()));
+  const spp = parseInt($("length").value, 10) === 4 ? 4 : 8;
+  $("durHint").textContent = "Takriban scenes " + n + " (≈ sekunde " + (n * clipSecs()).toFixed(1) + "), sehemu " + Math.ceil(n / spp) + " za ≈ sekunde " + (spp * clipSecs()).toFixed(0) + ".";
 }
+$("dur").oninput = durHint; $("length").onchange = durHint; durHint();
+$("lang").onchange = () => { if ($("lang").value !== "sw") $("voice").value = "model"; };
 
-function setBar(done, total) {
-  $("bar").classList.remove("hidden");
-  $("barfill").style.width = Math.min(100, Math.round(100 * done / Math.max(total, 1))) + "%";
-}
-
-function startTimer() {
-  t0 = Date.now();
-  clearInterval(timerId);
-  timerId = setInterval(() => {
-    const s = Math.round((Date.now() - t0) / 1000);
-    $("timer").textContent = "Muda: " + Math.floor(s / 60) + " dk " + (s % 60) + " s";
-  }, 1000);
-}
-
-function stopTimer() { clearInterval(timerId); }
-
-function finish() {
-  stopTimer();
-  clearInterval(pollId);
-  setBusy(false);
-  activeJobId = null;
-  try { localStorage.removeItem("jobId"); } catch (e) {}
-}
-
-// CHECK JOB STATUS
-async function poll(id) {
+// ---- Image upload (pick / paste) ----
+async function handleFile(file) {
+  if (!file || !file.type.startsWith("image/")) return;
+  err("e1", "");
   try {
-    const r = await fetch("/api/jobs/" + id);
-    if (!r.ok) throw new Error("Kazi haipatikani");
+    const bmp = await new Promise((ok, no) => {
+      const img = new Image(); const u = URL.createObjectURL(file);
+      img.onload = () => ok(img); img.onerror = no; img.src = u;
+    });
+    const scale = Math.min(1, 1280 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement("canvas");
+    c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
+    c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+    const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.88));
+    const fd = new FormData(); fd.append("image", blob, "ref.jpg");
+    const r = await fetch("/api/uploads", { method: "POST", body: fd });
     const j = await r.json();
-
-    if (j.status === "queued") {
-      showMsg(
-        j.ahead > 0
-          ? "Foleni: wapo " + j.ahead + " mbele yako…"
-          : "Inasubiri GPU…" + (j.worker_online ? "" : " (GPU imezimwa)"),
-        true
-      );
-    } else if (j.status === "running") {
-      const total = j.total_clips || 1;
-      const done = j.done_clips || 0;
-      showMsg(
-        "Inatengenezwa: " + (j.stage || "inaanza") + " (" + done + "/" + total + ")",
-        true
-      );
-      setBar(done, total);
-    } else if (j.status === "cancelled") {
-      finish();
-      showMsg("Video imeghairiwa.", false);
-    } else if (j.status === "done") {
-      finish();
-      showMsg("Tayari! 🎉", false);
-      $("vid").src = j.video + "?t=" + Date.now();
-      $("vid").classList.remove("hidden");
-      $("dl").href = j.video;
-      $("dl").classList.remove("hidden");
-    } else if (j.status === "failed") {
-      finish();
-      showMsg("Imeshindwa: " + (j.error || "hitilafu"), false, true);
-    }
-  } catch (e) {
-    showMsg("Tatizo la mtandao, najaribu tena…", true);
+    if (!r.ok) throw new Error(j.error || "Imeshindikana kupakia picha");
+    S.imageId = j.id;
+    $("prev").src = URL.createObjectURL(blob);
+    show("prev", true); show("rmImg", true);
+  } catch (e) { err("e1", e.message || "Picha haikupakiwa."); }
+}
+$("pick").onclick = () => $("file").click();
+$("file").onchange = e => handleFile(e.target.files[0]);
+document.addEventListener("paste", e => {
+  for (const it of (e.clipboardData && e.clipboardData.items) || []) {
+    if (it.type.startsWith("image/")) { handleFile(it.getAsFile()); break; }
   }
+});
+$("rmImg").onclick = () => { S.imageId = null; show("prev", false); show("rmImg", false); $("file").value = ""; };
+
+// ---- Examples ----
+[
+  ["Simba na chura", "Simba mkubwa wa dhahabu mwenye shati la bluu anakutana na chura mdogo wa kijani kijijini. Wanasalimiana kwa furaha kisha wanatembea pamoja kwenda sokoni wakicheka.\nSimba: Habari yako rafiki?\nChura: Nzuri sana!", "Simba mkubwa wa dhahabu mwenye shati la bluu. Chura mdogo wa kijani mwenye shati la njano."],
+  ["Nyani na mtalii", "Nyani anaiba kofia ya mtalii kwenye kituo cha safari, mtalii anashtuka kisha anacheka.", ""]
+].forEach(([t, idea, chars]) => {
+  const b = document.createElement("button");
+  b.type = "button"; b.className = "chip"; b.textContent = t;
+  b.onclick = () => { setMode("t2v"); $("idea").value = idea; $("chars").value = chars; };
+  $("chips").appendChild(b);
+});
+
+// ---- Plan ----
+function optionsPayload() {
+  return {
+    lang: $("lang").value, voice: $("voice").value, quality: $("quality").value,
+    length: parseInt($("length").value, 10), chain: $("chain").checked
+  };
 }
 
-// TRACK JOB
-function track(id) {
-  activeJobId = id;
-  setBusy(true);
-  startTimer();
-  $("vid").classList.add("hidden");
-  $("dl").classList.add("hidden");
-  showMsg("Imetumwa…", true);
-  clearInterval(pollId);
-  poll(id);
-  pollId = setInterval(() => poll(id), 3000);
-}
-
-// CANCEL VIDEO
-$("cancel").onclick = async () => {
-  if (!activeJobId) return;
-  const id = activeJobId;
-  $("cancel").disabled = true;
-  $("cancel").textContent = "Inaghairi...";
+async function requestPlan(answers, feedback) {
+  err("e1", ""); err("e2", "");
+  const idea = $("idea").value.trim();
+  if (idea.length < 3) { err("e1", "Andika wazo lako kwanza."); return; }
+  if (S.mode === "i2v" && !S.imageId) { err("e1", "Pakia picha kwanza."); return; }
+  const btn = answers || feedback ? $("replan") : $("analyze");
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = "Nachanganua…";
   try {
-    const response = await fetch("/api/jobs/" + id + "/cancel", { method: "POST" });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.message || "Imeshindikana kughairi video.");
-    showMsg("Ombi la kughairi limepokelewa...", true);
-    await poll(id);
-  } catch (error) {
-    showMsg(error.message || "Tatizo la kughairi video.", false, true);
-  } finally {
-    $("cancel").disabled = false;
-    $("cancel").textContent = "Ghairi video";
-  }
-};
-
-// CREATE VIDEO
-$("go").onclick = async () => {
-  const scenes = getScenes();
-  if (!scenes.length || scenes.some(x => x.scene.length < 5)) {
-    showMsg("Kila scene ielezwe (angalau herufi 5).", false, true);
-    return;
-  }
-  setBusy(true);
-  try {
-    const r = await fetch("/api/jobs", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        characters: $("characters").value.trim(),
-        scenes,
-        lang: $("lang").value,
-        voice: $("voice").value,
-        quality: $("quality").value,
-        length: parseInt($("length").value, 10),
-        chain: $("chain").checked
-      })
+    const r = await fetch("/api/plan", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Object.assign({
+        idea, characters: $("chars").value.trim(), duration: parseInt($("dur").value, 10) || 10,
+        mode: S.mode, image_id: S.imageId, answers: answers || [], feedback: feedback || "",
+        previous_plan: S.plan ? { understanding: S.plan.understanding, scenes: S.plan.scenes, characters: S.plan.characters } : null
+      }, optionsPayload()))
     });
     const j = await r.json();
-    if (!r.ok) {
-      setBusy(false);
-      showMsg(j.error || "Hitilafu", false, true);
-      return;
-    }
-    try { localStorage.setItem("jobId", j.id); } catch (e) {}
+    if (!r.ok) { err(S.plan ? "e2" : "e1", j.error || "Hitilafu"); return; }
+    S.plan = j; renderPlan(j); show("s1", false); show("s2", true); window.scrollTo(0, 0);
+  } catch (e) { err(S.plan ? "e2" : "e1", "Tatizo la mtandao."); }
+  finally { btn.disabled = false; btn.textContent = old; }
+}
+
+function renderPlan(p) {
+  $("understand").textContent = p.understanding || "(hakuna maelezo)";
+  $("planNote").textContent = p.note || ""; show("planNote", !!p.note);
+  $("planStats").textContent = "Scenes " + p.scenes.length + " • video ≈ sekunde " + p.actual_seconds +
+    " • sehemu " + p.parts_total + " • maandishi yanahitaji ≈ sekunde " + p.needed_seconds;
+  $("dur").value = p.duration;
+  $("chars2").value = p.characters || ""; $("chars2").dataset.en = p.characters_en || ""; $("chars2").dataset.orig = p.characters || "";
+  const qbox = $("questions"); qbox.innerHTML = "";
+  (p.questions || []).forEach(q => {
+    const d = document.createElement("div"); d.className = "q"; d.dataset.id = q.id; d.dataset.q = q.q;
+    d.innerHTML = "<p></p><div class='qopts'></div><input type='text' placeholder='Au andika jibu lako mwenyewe…'>";
+    d.querySelector("p").textContent = "❓ " + q.q;
+    (q.options || []).forEach(o => {
+      const b = document.createElement("button"); b.type = "button"; b.className = "qopt"; b.textContent = o.label;
+      b.onclick = () => {
+        d.querySelectorAll(".qopt").forEach(x => x.classList.remove("on")); b.classList.add("on");
+        d.dataset.a = o.label; if (o.set_duration) { d.dataset.dur = o.set_duration; $("dur").value = o.set_duration; durHint(); } else { delete d.dataset.dur; }
+      };
+      d.querySelector(".qopts").appendChild(b);
+    });
+    qbox.appendChild(d);
+  });
+  const sc = $("scenes2"); sc.innerHTML = "";
+  p.scenes.forEach(x => addScene(x.scene, x.scene_en, x.dialogue));
+  renumber();
+  $("start").textContent = "Anza kutengeneza sehemu ya 1";
+}
+
+function sceneCount() { return $("scenes2").children.length; }
+function renumber() {
+  [...$("scenes2").children].forEach((el, i) => {
+    el.querySelector(".sn").textContent = "Scene " + (i + 1);
+    el.querySelector(".rm").classList.toggle("hidden", sceneCount() === 1);
+  });
+  show("addScene", sceneCount() < 60);
+}
+function addScene(scene, en, dialogue) {
+  const el = document.createElement("div"); el.className = "scene";
+  el.innerHTML = '<h3><span class="sn"></span><button type="button" class="mini rm">Ondoa</button></h3>' +
+    '<label>Tukio</label><textarea class="sc" maxlength="500"></textarea>' +
+    '<label>Mazungumzo (Jina: maneno)</label><textarea class="dlg" maxlength="300"></textarea>';
+  el.querySelector(".sc").value = scene || ""; el.querySelector(".dlg").value = dialogue || "";
+  el.dataset.en = en || "";
+  el.querySelector(".sc").addEventListener("input", () => { el.dataset.en = ""; });  // tukio limebadilika: tafsiri upya
+  el.querySelector(".rm").onclick = () => { el.remove(); renumber(); };
+  $("scenes2").appendChild(el); renumber();
+}
+$("addScene").onclick = () => { addScene("", "", ""); };
+
+function collectAnswers() {
+  const out = [];
+  document.querySelectorAll("#questions .q").forEach(d => {
+    const typed = d.querySelector("input").value.trim();
+    const a = typed || d.dataset.a || "";
+    if (a) out.push({ id: d.dataset.id, q: d.dataset.q, a });
+  });
+  return out;
+}
+
+$("analyze").onclick = () => { S.plan = null; requestPlan(null, ""); };
+$("replan").onclick = () => requestPlan(collectAnswers(), $("feedback").value.trim());
+$("back").onclick = () => { show("s2", false); show("s1", true); };
+
+// ---- Start project ----
+$("start").onclick = async () => {
+  err("e2", "");
+  const scenes = [...$("scenes2").children].map(el => ({
+    scene: el.querySelector(".sc").value.trim(), scene_en: el.dataset.en || "", dialogue: el.querySelector(".dlg").value.trim()
+  })).filter(x => x.scene || x.dialogue);
+  if (!scenes.length || scenes.some(x => x.scene.length < 5)) { err("e2", "Kila scene ielezwe (angalau herufi 5)."); return; }
+  const c2 = $("chars2");
+  const enOk = c2.value === c2.dataset.orig;
+  $("start").disabled = true;
+  try {
+    const r = await fetch("/api/projects", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Object.assign({
+        scenes, characters: c2.value.trim(), characters_en: enOk ? (c2.dataset.en || "") : "",
+        image_id: S.imageId, mode: S.mode, title: $("idea").value.trim().slice(0, 60)
+      }, optionsPayload()))
+    });
+    const j = await r.json();
+    if (!r.ok) { err("e2", j.error || "Hitilafu"); return; }
     track(j.id);
-  } catch (e) {
-    setBusy(false);
-    showMsg("Tatizo la mtandao.", false, true);
-  }
+  } catch (e) { err("e2", "Tatizo la mtandao."); }
+  finally { $("start").disabled = false; }
 };
 
-// RESTORE PREVIOUS JOB
-try {
-  const old = localStorage.getItem("jobId");
-  if (old) track(old);
-} catch (e) {}
+// ---- Progress / project view ----
+function setRing(p) {
+  const v = Math.max(0, Math.min(100, p));
+  $("fg").style.strokeDashoffset = CIRC * (1 - v / 100);
+  $("pct").textContent = Math.round(v) + "%";
+}
 
+function track(id) {
+  S.projectId = id; S.doneSeen = {}; S.sig = "";
+  try { localStorage.setItem("projectId", id); } catch (e) {}
+  show("s1", false); show("s2", false); show("s3", true);
+  clearInterval(S.timer); pollProject(); S.timer = setInterval(pollProject, 2500);
+}
+
+async function pollProject() {
+  try {
+    const r = await fetch("/api/projects/" + S.projectId);
+    if (r.status === 404) { fresh(); return; }
+    renderProject(await r.json());
+  } catch (e) { $("stage").textContent = "Tatizo la mtandao, najaribu tena…"; }
+}
+
+function renderProject(p) {
+  const act = p.parts[p.active_index];
+  if (!act) return;
+  const total = p.parts_total;
+  $("ptitle").textContent = (p.title || "Mradi") + " • sehemu " + (act.index + 1) + " kati ya " + total;
+
+  const status = act.status;
+  if (status === "queued") {
+    setRing(0);
+    $("stage").textContent = act.ahead > 0 ? "Foleni: wapo " + act.ahead + " mbele yako" : "Inasubiri GPU…" + (p.worker_online ? "" : " (GPU imezimwa)");
+    $("eta").textContent = "";
+  } else if (status === "running") {
+    setRing(act.percent);
+    $("stage").textContent = act.stage || "inaanza";
+    $("eta").textContent = act.percent >= 4 ? "Imebaki takriban " + fmtTime(act.elapsed * (100 - act.percent) / act.percent) : "Inakadiria muda…";
+  } else if (status === "done") {
+    setRing(100); $("stage").textContent = "Sehemu " + (act.index + 1) + " imekamilika"; $("eta").textContent = "";
+  } else if (status === "failed" || status === "cancelled") {
+    $("stage").textContent = status === "failed" ? "Imeshindwa" : "Imeghairiwa"; $("eta").textContent = "";
+  }
+  err("e3", status === "failed" ? (act.error || "Hitilafu") : "");
+
+  // activity feed
+  const feed = $("feed"); const log = act.log || [];
+  const atBottom = feed.scrollTop + feed.clientHeight >= feed.scrollHeight - 20;
+  feed.innerHTML = ""; log.forEach(x => { const d = document.createElement("div"); d.textContent = x.m; feed.appendChild(d); });
+  if (atBottom) feed.scrollTop = feed.scrollHeight;
+  show("feed", log.length > 0);
+
+  // notification when a part completes
+  const newlyDone = p.parts.filter(x => x.status === "done" && !S.doneSeen[x.index]);
+  if (newlyDone.length) {
+    const first = Object.keys(S.doneSeen).length === 0 && S.sig === "";
+    newlyDone.forEach(x => { S.doneSeen[x.index] = true; });
+    if (!first) {
+      const n = newlyDone[newlyDone.length - 1].index + 1;
+      $("banner").textContent = "✅ Sehemu " + n + " imekamilika! " + (p.can_next ? "Bonyeza kitufe hapa chini kuendelea na sehemu inayofuata." : "Sehemu zote zimekamilika. Unaweza kuziunganisha.");
+      show("banner", true);
+      try { navigator.vibrate && navigator.vibrate(200); } catch (e) {}
+      document.title = "✅ Sehemu " + n + " tayari";
+    }
+  }
+
+  // buttons
+  const busy = status === "queued" || status === "running";
+  show("cancel", busy); $("cancel").dataset.id = act.id || "";
+  show("next", p.can_next);
+  if (p.can_next) {
+    const nextSecs = p.parts[p.next_index] ? p.parts[p.next_index].seconds : 0;
+    $("next").textContent = "▶ Endelea na sehemu " + (p.next_index + 1) + " (+≈" + Math.round(nextSecs) + " s)";
+  }
+  show("retry", p.can_retry);
+  show("merge", p.done_parts >= 2);
+
+  // parts list (render only when changed)
+  const sig = JSON.stringify(p.parts.map(x => [x.index, x.status, x.video])) + (p.merged_video || "");
+  if (sig !== S.sig) {
+    S.sig = sig;
+    const box = $("parts"); box.innerHTML = "";
+    p.parts.filter(x => x.status === "done").forEach(x => {
+      const d = document.createElement("div"); d.className = "part";
+      d.innerHTML = "<h4>Sehemu " + (x.index + 1) + " (scenes " + x.scenes[0] + "–" + x.scenes[1] + ", ≈" + Math.round(x.seconds) + " s)</h4>" +
+        "<video controls playsinline preload='metadata'></video><a class='dl' download>⬇ Pakua sehemu hii</a>";
+      d.querySelector("video").src = x.video; d.querySelector("a").href = x.video;
+      box.appendChild(d);
+    });
+    const mb = $("mergedBox"); mb.innerHTML = "";
+    if (p.merged_video) {
+      const d = document.createElement("div"); d.className = "part";
+      d.innerHTML = "<h4>🎞 Video kamili (vipande vyote)</h4><video controls playsinline preload='metadata'></video><a class='dl' download>⬇ Pakua video kamili</a>";
+      d.querySelector("video").src = p.merged_video + "?t=" + Date.now(); d.querySelector("a").href = p.merged_video;
+      mb.appendChild(d);
+    }
+  }
+  S.last = p;
+}
+
+$("cancel").onclick = async () => {
+  const id = $("cancel").dataset.id; if (!id) return;
+  $("cancel").disabled = true;
+  try { await fetch("/api/jobs/" + id + "/cancel", { method: "POST" }); } catch (e) {}
+  $("cancel").disabled = false; pollProject();
+};
+async function postAct(path, body, btn, errMsg) {
+  btn.disabled = true; err("e3", "");
+  try {
+    const r = await fetch("/api/projects/" + S.projectId + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+    const j = await r.json();
+    if (!r.ok) { err("e3", j.error || errMsg); return null; }
+    return j;
+  } catch (e) { err("e3", "Tatizo la mtandao."); return null; }
+  finally { btn.disabled = false; }
+}
+$("next").onclick = async () => { show("banner", false); document.title = "Studio ya Video ya AI"; await postAct("/next", {}, $("next"), "Imeshindikana"); S.sig = ""; pollProject(); };
+$("retry").onclick = async () => { await postAct("/next", { retry: true }, $("retry"), "Imeshindikana"); pollProject(); };
+$("merge").onclick = async () => {
+  $("merge").textContent = "Naunganisha…";
+  const j = await postAct("/merge", {}, $("merge"), "Kuunganisha kumeshindikana");
+  $("merge").textContent = "🔗 Unganisha vipande vyote kuwa video moja";
+  S.sig = ""; if (j) pollProject();
+};
+
+function fresh() {
+  clearInterval(S.timer); S.projectId = null; S.plan = null;
+  try { localStorage.removeItem("projectId"); } catch (e) {}
+  document.title = "Studio ya Video ya AI";
+  show("s3", false); show("s2", false); show("s1", true);
+}
+$("fresh").onclick = fresh;
+
+try { const old = localStorage.getItem("projectId"); if (old) track(old); } catch (e) {}
+setMode("t2v");
 </script>
-
 </body>
 </html>
