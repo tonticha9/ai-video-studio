@@ -69,12 +69,21 @@ def job_is_cancelled(job_id):
         return False
 
 
-def report_progress(job_id, done, total, stage):
+_last_post = {"t": 0.0}
+
+
+def report_progress(job_id, done, total, stage, percent=0.0, log=None, force=True):
+    """Tuma maendeleo kwa Render (asilimia, hatua, na ujumbe wa logi)."""
+    now = time.time()
+    if not force and now - _last_post["t"] < 1.2:
+        return
+    _last_post["t"] = now
     try:
         requests.post(
             f"{RENDER_URL}/api/worker/progress/{job_id}",
             headers=HEAD,
-            json={"done": done, "total": total, "stage": stage},
+            json={"done": done, "total": total, "stage": stage,
+                  "percent": round(percent, 1), "log": log or ""},
             timeout=15,
         )
     except requests.RequestException:
@@ -537,7 +546,7 @@ def _to_pil(frame):
     return Image.fromarray(arr)
 
 
-def generate_clip(job_id, prompt, quality, length, image, raw_mp4, label):
+def generate_clip(job_id, prompt, quality, length, image, raw_mp4, label, on_step=None):
     """Tengeneza clip moja kwenye raw_mp4. Rudisha fremu ya mwisho (PIL) au None."""
     height, width = RESOLUTION.get(quality, RESOLUTION["fast"])
     num_frames = FRAMES.get(length, 49)
@@ -547,9 +556,11 @@ def generate_clip(job_id, prompt, quality, length, image, raw_mp4, label):
         raise JobCancelled()
 
     if MOCK:
-        for _ in range(4):
+        for k in range(4):
             if job_is_cancelled(job_id):
                 raise JobCancelled()
+            if on_step:
+                on_step(k + 1, 4)
             time.sleep(0.25)
         seconds = num_frames / FPS
         run_ffmpeg([
@@ -564,6 +575,8 @@ def generate_clip(job_id, prompt, quality, length, image, raw_mp4, label):
 
     def cancellation_callback(_pipeline, step_index, _timestep, callback_kwargs):
         print(f"  [{label}] hatua {step_index + 1}/{STEPS}", flush=True)
+        if on_step:
+            on_step(step_index + 1, STEPS)
         if job_is_cancelled(job_id):
             raise JobCancelled()
         return callback_kwargs
@@ -603,14 +616,15 @@ def generate_clip(job_id, prompt, quality, length, image, raw_mp4, label):
     return last
 
 
-def run_clip(job_id, prompt, quality, length, image, raw_mp4, label):
+def run_clip(job_id, prompt, quality, length, image, raw_mp4, label, on_step=None):
     """Kosa la gpu2: rudi offload (clip hii tu hurudiwa). OOM kwenye ubora wa juu: eleza wazi."""
+    args = (job_id, prompt, quality, length, image, raw_mp4, label, on_step)
     if MOCK:
-        return generate_clip(job_id, prompt, quality, length, image, raw_mp4, label)
+        return generate_clip(*args)
     import torch
 
     try:
-        return generate_clip(job_id, prompt, quality, length, image, raw_mp4, label)
+        return generate_clip(*args)
     except JobCancelled:
         raise
     except torch.cuda.OutOfMemoryError:
@@ -623,18 +637,41 @@ def run_clip(job_id, prompt, quality, length, image, raw_mp4, label):
             raise
         traceback.print_exc()
         fallback_to_offload()
-        return generate_clip(job_id, prompt, quality, length, image, raw_mp4, label)
+        return generate_clip(*args)
     except Exception:
         if ACTIVE_STRATEGY == "offload":
             raise
         traceback.print_exc()
         fallback_to_offload()
-        return generate_clip(job_id, prompt, quality, length, image, raw_mp4, label)
+        return generate_clip(*args)
 
 
 # ----------------------------------------------------------------------------
 # Kazi nzima (scenes nyingi)
 # ----------------------------------------------------------------------------
+def download_start_image(job, workdir):
+    """Rudisha picha ya kuanzia (PIL) kutoka picha iliyopakiwa au fremu ya mwisho ya sehemu iliyopita."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    if job.get("image_id"):
+        response = requests.get(f"{RENDER_URL}/api/uploads/{job['image_id']}", timeout=60)
+        response.raise_for_status()
+        return Image.open(BytesIO(response.content)).convert("RGB"), "picha uliyopakia"
+    prev = job.get("prev_job_id")
+    if prev:
+        response = requests.get(f"{RENDER_URL}/videos/{prev}.mp4", timeout=120)
+        response.raise_for_status()
+        src = os.path.join(workdir, "prev.mp4")
+        with open(src, "wb") as handle:
+            handle.write(response.content)
+        frame = os.path.join(workdir, "prev_last.png")
+        run_ffmpeg(["-sseof", "-0.3", "-i", src, "-frames:v", "1", frame])
+        return Image.open(frame).convert("RGB"), "fremu ya mwisho ya sehemu iliyopita"
+    return None, ""
+
+
 def process_job(job, output_path):
     job_id = job["id"]
     scenes = job.get("scenes") or [
@@ -650,47 +687,82 @@ def process_job(job, output_path):
     quality = job.get("quality", "fast")
     total = len(scenes)
 
+    def pct(index, fraction):
+        return min(97.0, 97.0 * (index + fraction) / total)
+
+    def say(index, fraction, stage, message=None, force=True):
+        report_progress(job_id, index, total, stage, pct(index, fraction), message, force)
+
     workdir = tempfile.mkdtemp(prefix=f"job_{job_id}_")
     try:
-        report_progress(job_id, 0, total, "inatafsiri")
+        part = job.get("part_index")
+        head = f"Sehemu {part + 1}: " if part is not None else ""
+        say(0, 0.0, "inaanza", f"{head}Nimepokea kazi: scenes {total}, ubora {quality}, sauti {voice_mode}.")
+
+        characters_en = job.get("characters_en") or ""
         characters = job.get("characters", "")
-        characters_en = translate_to_english(characters) if lang == "sw" else characters
+        if not characters_en and characters:
+            if lang == "sw":
+                say(0, 0.0, "inatafsiri", "Natafsiri maelezo ya wahusika kwenda Kiingereza...")
+                characters_en = translate_to_english(characters)
+            else:
+                characters_en = characters
+
+        start_image, start_source = download_start_image(job, workdir)
+        if start_image is not None:
+            say(0, 0.0, "picha", f"Nimepata {start_source}; itakuwa mwanzo wa video.")
 
         final_paths, speakers, last_frame = [], {}, None
         for index, item in enumerate(scenes):
             label = f"scene {index + 1}/{total}"
             if job_is_cancelled(job_id):
                 raise JobCancelled()
-            report_progress(job_id, index, total, f"scene {index + 1}")
 
             scene_text = item.get("scene", "")
             dialogue = item.get("dialogue", "")
-            scene_en = translate_to_english(scene_text) if lang == "sw" else scene_text
+            say(index, 0.0, f"scene {index + 1}", f"{label}: naelewa tukio na kuandaa maelezo ya picha...")
+            scene_en = item.get("scene_en") or (
+                translate_to_english(scene_text) if lang == "sw" else scene_text)
             dialogue_model = (
-                translate_to_english(dialogue) if (lang == "sw" and voice_mode == "model") else dialogue
-            )
+                translate_to_english(dialogue) if (lang == "sw" and voice_mode == "model") else dialogue)
             prompt = build_prompt(characters_en, scene_en, dialogue_model, voice_mode)
+            say(index, 0.05, f"scene {index + 1}", f"{label}: nimeandaa maelezo kwa model: {scene_en[:140]}")
 
+            if index == 0 and start_image is not None:
+                image = start_image
+            elif chain and last_frame is not None:
+                image = last_frame
+            else:
+                image = None
+
+            def on_step(step, steps, index=index):
+                say(index, 0.05 + 0.75 * step / steps, f"scene {index + 1}: hatua {step}/{steps}", force=False)
+
+            say(index, 0.05, f"scene {index + 1}", f"{label}: natengeneza mwendo na rangi za video...")
             raw_mp4 = os.path.join(workdir, f"raw_{index}.mp4")
-            image = last_frame if (chain and last_frame is not None) else None
-            last_frame = run_clip(job_id, prompt, quality, length, image, raw_mp4, label)
+            t_clip = time.time()
+            last_frame = run_clip(job_id, prompt, quality, length, image, raw_mp4, label, on_step)
 
             voice_wav, voice_seconds = None, 0.0
             if voice_mode == "tts" and dialogue.strip():
-                report_progress(job_id, index, total, f"sauti scene {index + 1}")
+                names = ", ".join(n for n, _ in parse_dialogue(dialogue) if n) or "msimulizi"
+                say(index, 0.82, f"sauti scene {index + 1}", f"{label}: naongeza sauti ya Kiswahili ({names})...")
                 wav_path = os.path.join(workdir, f"voice_{index}.wav")
                 seconds = make_voice(dialogue, speakers, wav_path, workdir)
                 if seconds:
                     voice_wav, voice_seconds = wav_path, seconds
 
+            say(index, 0.92, f"scene {index + 1}", f"{label}: naunganisha picha na sauti...")
             final_mp4 = os.path.join(workdir, f"clip_{index}.mp4")
             finalize_clip(raw_mp4, voice_wav, voice_seconds, FRAMES.get(length, 49) / FPS, final_mp4)
             final_paths.append(final_mp4)
-            report_progress(job_id, index + 1, total, f"scene {index + 1} imekamilika")
+            say(index + 1, 0.0, f"scene {index + 1} imekamilika",
+                f"{label} imekamilika kwa sekunde {round(time.time() - t_clip)}.")
 
         if job_is_cancelled(job_id):
             raise JobCancelled()
-        report_progress(job_id, total, total, "naunganisha video")
+        report_progress(job_id, total, total, "naunganisha video", 98.0,
+                        "Naunganisha scenes zote kuwa video moja...")
         concat_clips(final_paths, output_path, workdir)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
