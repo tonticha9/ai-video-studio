@@ -1,11 +1,19 @@
-"""Kaggle GPU worker wa AI Video Studio v3.
+"""GPU worker wa AI Video Studio v5 (Kaggle / Colab).
 
-Uwezo mpya: scenes nyingi -> clips -> video moja (ffmpeg), tafsiri Kiswahili -> Kiingereza,
-sauti ya Kiswahili (TTS) juu ya video, picha ya mwisho ya clip inakuwa mwanzo wa inayofuata,
-chaguo za ubora (fast / balanced / high), na ngazi za fallback za GPU.
+Mabadiliko makubwa ya v5:
+  1. SAUTI KWANZA: sauti ya Kiswahili inatengenezwa kabla ya video. Urefu wa kila clip
+     unatokana na urefu wa sauti, kwa hiyo maneno hayakatiki. Sentensi ndefu zinagawanywa
+     kwenye clips mbili au zaidi (zinaunganishwa kwa fremu ya mwisho).
+  2. PICHA YA MWANZO KWA KILA SCENE: SDXL-Turbo inatengeneza picha ya scene (wahusika + tukio,
+     seed ileile kwa wahusika walewale), kisha Kandinsky inaifanya video (image-to-video).
+     Hii inaboresha muonekano wa mhusika na kufuata maelezo.
+  3. Sauti ya model (inayotoa kelele kama maneno) inapunguzwa sana wakati sauti yetu ipo.
+
+Zingine (scenes nyingi, ffmpeg, tafsiri, edge-tts, fallback ya GPU, image-to-video ya mtumiaji)
+zimebaki kama v4.
 """
 import gc
-import json
+import math
 import os
 import re
 import shutil
@@ -15,6 +23,7 @@ import threading
 import time
 import traceback
 import wave
+import zlib
 
 import requests
 
@@ -31,10 +40,20 @@ DTYPE = os.environ.get("DTYPE", "fp16")
 STEPS = int(os.environ.get("STEPS", "10"))
 
 MODEL_ID = "kandinskylab/Kandinsky-6.0-Lite-distill-5s-Diffusers"
+SDXL_ID = "stabilityai/sdxl-turbo"
 TRANSLATE_ID = "facebook/nllb-200-distilled-600M"
 TTS_ID = "facebook/mms-tts-swh"
 # TTS_ENGINE: auto (edge kwanza, kisha MMS) | edge | mms
 TTS_ENGINE = os.environ.get("TTS_ENGINE", "auto")
+
+# REF_IMAGES: auto (washa ikiwa RAM >= GB 20) | 1 (lazimisha) | 0 (zima)
+REF_IMAGES = os.environ.get("REF_IMAGES", "auto")
+# START_MODE: auto (picha ya scene kwa kila scene) | chain (fremu ya mwisho tu, kama v4)
+START_MODE = os.environ.get("START_MODE", "auto")
+# Mwendo wa mdomo kwenye maelezo wakati sauti yetu ipo
+TALK_CUE = os.environ.get("TALK_CUE", "1") == "1"
+# Sauti ya kelele ya model chini ya sauti yetu (0 = kimya kabisa)
+AMBIENT_VOL = float(os.environ.get("AMBIENT_VOL", "0.15"))
 
 FPS = 24
 # Ukubwa lazima uwe kigawe cha 32. frames = 4k+1.
@@ -43,7 +62,13 @@ RESOLUTION = {
     "balanced": (320, 576),
     "high": (480, 832),
 }
-FRAMES = {2: 49, 4: 97}
+FRAMES = {2: 49, 4: 97}           # urefu wa chaguo-msingi kwa scenes zisizo na sauti
+MIN_FRAMES = 49
+MAX_FRAMES = max(MIN_FRAMES, int(os.environ.get("MAX_FRAMES", "97")))
+MAX_FRAMES = 4 * ((MAX_FRAMES - 1) // 4) + 1
+LEAD, TAIL, GAP = 0.15, 0.30, 0.25   # kimya kabla/baada ya sauti na kati ya mistari (sekunde)
+# Sauti ya kipande kimoja isizidi hii (ili ipate nafasi ndani ya clip ndefu zaidi)
+PIECE_LIMIT = (MAX_FRAMES - 1) / float(FPS) - LEAD - TAIL
 PITCH = [1.0, 0.85, 1.15, 0.75]  # sauti tofauti kwa wahusika tofauti
 
 pipe = None
@@ -91,7 +116,7 @@ def report_progress(job_id, done, total, stage, percent=0.0, log=None, force=Tru
 
 
 # ----------------------------------------------------------------------------
-# Tafsiri (Kiswahili -> Kiingereza) na sauti (Kiswahili TTS)
+# Tafsiri (Kiswahili -> Kiingereza)
 # ----------------------------------------------------------------------------
 _tr = {"tok": None, "model": None, "failed": False, "cache": {}}
 
@@ -128,6 +153,9 @@ def translate_to_english(text):
         return text
 
 
+# ----------------------------------------------------------------------------
+# Sauti ya Kiswahili (TTS)
+# ----------------------------------------------------------------------------
 _tts = {"tok": None, "model": None, "failed": False}
 
 
@@ -150,6 +178,17 @@ def _read_wav(path):
         rate = w.getframerate()
         raw = w.readframes(w.getnframes())
     return np.frombuffer(raw, dtype="<i2").astype("float32") / 32767.0, rate
+
+
+def _resample(samples, src, dst):
+    if src == dst or len(samples) == 0:
+        return samples
+    import numpy as np
+
+    n = max(1, int(len(samples) * dst / float(src)))
+    x_old = np.linspace(0.0, 1.0, len(samples), endpoint=False)
+    x_new = np.linspace(0.0, 1.0, n, endpoint=False)
+    return np.interp(x_new, x_old, samples).astype("float32")
 
 
 _edge = {"voices": None, "failed": False}
@@ -213,7 +252,7 @@ def _tts_line(text, wav_path, speaker_index=0):
         import numpy as np
 
         rate = 16000
-        seconds = max(0.6, min(4.0, 0.06 * len(text)))
+        seconds = max(0.6, min(6.0, 0.06 * len(text)))
         t = np.linspace(0, seconds, int(rate * seconds), endpoint=False)
         _write_wav(wav_path, 0.3 * np.sin(2 * np.pi * 220 * t), rate)
         return rate, False
@@ -242,7 +281,7 @@ def _shift_pitch(src, dst, rate, factor):
 
 
 def parse_dialogue(text):
-    """'Simba: Habari?\\nChura: Nzuri!' -> [('Simba','Habari?'),('Chura','Nzuri!')]"""
+    """'Simba: Habari?\\nChura: Nzuri!' -> [('simba','Habari?'),('chura','Nzuri!')]"""
     lines = []
     for raw in re.split(r"[\n;]+", text or ""):
         raw = raw.strip()
@@ -256,8 +295,68 @@ def parse_dialogue(text):
     return lines
 
 
-def make_voice(dialogue, speakers, out_wav, workdir):
-    """Tengeneza faili moja ya sauti kwa mazungumzo ya scene. Rudisha sekunde au None."""
+def synth_piece(text, speaker_index, workdir, tag):
+    """Sauti ya kipande kimoja (pitch imebadilishwa kwa mhusika). Rudisha (samples, rate)."""
+    raw_wav = os.path.join(workdir, f"{tag}_raw.wav")
+    shifted = os.path.join(workdir, f"{tag}.wav")
+    rate, used_edge = _tts_line(text, raw_wav, speaker_index)
+    if used_edge:
+        # Sauti 2 halisi (kike/kiume); wahusika wa 3+ wanabadilishwa pitch kidogo.
+        factor = 1.0 if speaker_index < 2 else PITCH[speaker_index % len(PITCH)]
+    else:
+        factor = PITCH[speaker_index % len(PITCH)]
+    _shift_pitch(raw_wav, shifted, rate, factor)
+    return _read_wav(shifted)
+
+
+def _split_half(text):
+    """Gawanya sentensi mbili karibu na katikati (penye alama ya uandishi kwanza)."""
+    text = text.strip()
+    if len(text.split()) < 2:
+        return None
+    mid = len(text) / 2.0
+    best, best_dist = None, None
+    for m in re.finditer(r"[,;:.!?…]\s+", text):
+        dist = abs(m.end() - mid)
+        if best is None or dist < best_dist:
+            best, best_dist = m.end(), dist
+    if best is None or not (0.25 * len(text) <= best <= 0.75 * len(text)):
+        spaces = [m.start() for m in re.finditer(r"\s", text)]
+        if not spaces:
+            return None
+        best = min(spaces, key=lambda p: abs(p - mid))
+    left, right = text[:best].strip(), text[best:].strip()
+    if not left or not right:
+        return None
+    return left, right
+
+
+def fit_pieces(text, speaker_index, workdir, tag, limit, depth=0):
+    """Tengeneza sauti; ikizidi `limit` sekunde, gawanya maandishi na jaribu tena."""
+    samples, rate = synth_piece(text, speaker_index, workdir, tag)
+    if len(samples) / float(rate) <= limit or depth >= 4:
+        return [(text, samples, rate)]
+    halves = _split_half(text)
+    if not halves:
+        return [(text, samples, rate)]
+    out = []
+    for i, part in enumerate(halves):
+        out.extend(fit_pieces(part, speaker_index, workdir, f"{tag}{i}", limit, depth + 1))
+    return out
+
+
+def frames_for(seconds):
+    """Idadi ya fremu (4k+1) inayotosha sekunde hizi, ndani ya MIN..MAX_FRAMES."""
+    n = int(math.ceil(seconds * FPS))
+    frames = 4 * int(math.ceil((n - 1) / 4.0)) + 1
+    return max(MIN_FRAMES, min(MAX_FRAMES, frames))
+
+
+def make_voice_chunks(dialogue, speakers, workdir, tag):
+    """Mazungumzo ya scene -> vipande vya sauti (kila kimoja kinatosha clip moja).
+
+    Rudisha orodha ya dict {wav, seconds, text, names} au None (sauti imeshindikana / hakuna).
+    """
     if _tts["failed"]:
         return None
     lines = parse_dialogue(dialogue)
@@ -266,31 +365,56 @@ def make_voice(dialogue, speakers, out_wav, workdir):
     try:
         import numpy as np
 
-        pieces, rate_final = [], None
-        for index, (name, spoken) in enumerate(lines):
+        pieces, base_rate = [], None
+        for li, (name, spoken) in enumerate(lines):
             spoken = re.sub(r"[\"'“”‘’*_]", "", spoken)
             if not spoken.strip():
                 continue
             if name not in speakers:
                 speakers[name] = len(speakers)
-            speaker_index = speakers[name]
-            raw_wav = os.path.join(workdir, f"line{index}_raw.wav")
-            shifted = os.path.join(workdir, f"line{index}.wav")
-            rate, used_edge = _tts_line(spoken, raw_wav, speaker_index)
-            if used_edge:
-                # Sauti 2 halisi (kike/kiume); wahusika wa 3+ wanabadilishwa urefu kidogo.
-                factor = 1.0 if speaker_index < 2 else PITCH[speaker_index % len(PITCH)]
-            else:
-                factor = PITCH[speaker_index % len(PITCH)]
-            _shift_pitch(raw_wav, shifted, rate, factor)
-            samples, rate_final = _read_wav(shifted)
-            pieces.append(samples)
-            pieces.append(np.zeros(int(0.25 * rate_final), dtype="float32"))
+            for txt, samples, rate in fit_pieces(
+                    spoken, speakers[name], workdir, f"{tag}_{li}", PIECE_LIMIT):
+                if base_rate is None:
+                    base_rate = rate
+                pieces.append((name, txt, _resample(samples, rate, base_rate)))
         if not pieces:
             return None
-        combined = np.concatenate(pieces)
-        _write_wav(out_wav, combined, rate_final)
-        return len(combined) / float(rate_final)
+
+        chunks, cur, cur_dur = [], [], 0.0
+
+        def flush():
+            if not cur:
+                return
+            parts = [np.zeros(int(LEAD * base_rate), dtype="float32")]
+            for k, (_n, _t, samples) in enumerate(cur):
+                if k:
+                    parts.append(np.zeros(int(GAP * base_rate), dtype="float32"))
+                parts.append(samples)
+            parts.append(np.zeros(int(TAIL * base_rate), dtype="float32"))
+            audio = np.concatenate(parts)
+            wav_path = os.path.join(workdir, f"{tag}_chunk{len(chunks)}.wav")
+            _write_wav(wav_path, audio, base_rate)
+            names = []
+            for n, _t, _s in cur:
+                if n and n not in names:
+                    names.append(n)
+            chunks.append({
+                "wav": wav_path,
+                "seconds": len(audio) / float(base_rate),
+                "text": " ".join(t for _n, t, _s in cur),
+                "names": names,
+            })
+
+        for piece in pieces:
+            dur = len(piece[2]) / float(base_rate)
+            if cur and (cur[-1][0] != piece[0] or cur_dur + GAP + dur > PIECE_LIMIT):
+                flush()
+                cur, cur_dur = [piece], dur
+            else:
+                cur_dur += dur + (GAP if cur else 0.0)
+                cur.append(piece)
+        flush()
+        return chunks
     except Exception:
         traceback.print_exc()
         print("Sauti ya Kiswahili imeshindikana; naendelea bila hiyo.", flush=True)
@@ -315,20 +439,17 @@ def run_ffmpeg(args):
     subprocess.run(cmd, check=True)
 
 
-def wav_seconds(path):
-    with wave.open(path, "rb") as w:
-        return w.getnframes() / float(w.getframerate())
-
-
 def finalize_clip(raw_mp4, voice_wav, voice_seconds, clip_seconds, out_mp4):
     """Sanifisha clip (24fps, aac 44.1k stereo) na changanya sauti ya Kiswahili ikiwepo."""
     if voice_wav:
-        extra = max(0.0, voice_seconds + 0.4 - clip_seconds)
+        # voice_seconds tayari ina kimya cha mwanzo/mwisho; clip imechaguliwa kuitosha.
+        # Ikizidi (kipande kisichogawanyika), shikilia fremu ya mwisho badala ya kukata sauti.
+        extra = max(0.0, voice_seconds - clip_seconds)
         total = clip_seconds + extra
         vf = f"tpad=stop_mode=clone:stop_duration={extra:.2f}," if extra > 0 else ""
         graph = (
             f"[0:v]{vf}fps={FPS},format=yuv420p[v];"
-            "[0:a]aresample=44100,volume=0.7[a0];"
+            f"[0:a]aresample=44100,volume={AMBIENT_VOL}[a0];"
             "[1:a]aresample=44100,volume=2.0[a1];"
             "[a0][a1]amix=inputs=2:duration=longest:dropout_transition=0[a]"
         )
@@ -365,12 +486,19 @@ def concat_clips(paths, out_mp4, workdir):
 # ----------------------------------------------------------------------------
 # Prompt
 # ----------------------------------------------------------------------------
-def build_prompt(characters, scene, dialogue, voice_mode):
+def build_prompt(characters, scene, dialogue, voice_mode, talking=False, speaker=""):
     parts = ["cinematic shot:"]
     if characters:
         parts.append(characters.strip().rstrip(".") + ".")
     parts.append(scene.strip().rstrip(".") + ".")
-    parts.append("Photorealistic, natural lighting, steady camera.")
+    if talking and TALK_CUE:
+        if speaker:
+            parts.append(f"The {speaker.lower()} is speaking, mouth moving naturally; "
+                         "the other characters listen.")
+        else:
+            parts.append("The characters are talking, with natural mouth and head movement.")
+    parts.append("Medium wide shot, all characters fully visible and staying in frame. "
+                 "Static camera, no zoom, no camera movement. Natural lighting.")
     if voice_mode == "model" and dialogue.strip():
         parts.append(
             f"Audio: {dialogue.strip().rstrip('.')}, with natural ambient sounds."
@@ -381,6 +509,131 @@ def build_prompt(characters, scene, dialogue, voice_mode):
         parts.append("Audio: natural ambient sounds only. No speech or dialogue.")
     parts.append("No text or logos.")
     return " ".join(parts)
+
+
+# ----------------------------------------------------------------------------
+# Picha ya mwanzo ya kila scene (SDXL-Turbo)
+# ----------------------------------------------------------------------------
+_sd = {"pipe": None, "failed": False}
+
+
+def _ram_gb():
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("MemTotal"):
+                    return int(line.split()[1]) / 1024.0 / 1024.0
+    except Exception:
+        pass
+    return 0.0
+
+
+def refs_enabled():
+    if START_MODE == "chain" or REF_IMAGES == "0":
+        return False
+    if MOCK or REF_IMAGES == "1":
+        return True
+    return _ram_gb() >= 20.0   # Colab ya bure (~GB 12.7) inazimwa kiotomatiki
+
+
+def get_sdxl():
+    """Pakia SDXL-Turbo mara ya kwanza (CPU offload kwenye GPU yenye nafasi kubwa zaidi)."""
+    if _sd["failed"]:
+        return None
+    if _sd["pipe"] is not None:
+        return _sd["pipe"]
+    try:
+        import torch
+        from diffusers import AutoPipelineForText2Image
+
+        best, best_free = 0, -1
+        for i in range(torch.cuda.device_count()):
+            free, _total = torch.cuda.mem_get_info(i)
+            if free > best_free:
+                best, best_free = i, free
+        print(f"SDXL-Turbo: GPU {best} ina nafasi ya GiB {best_free / 2 ** 30:.1f}", flush=True)
+        if best_free < 5.5 * 2 ** 30:
+            print("Nafasi ya GPU haitoshi kwa SDXL-Turbo; naruka picha za mwanzo.", flush=True)
+            return None
+        p = AutoPipelineForText2Image.from_pretrained(
+            SDXL_ID, torch_dtype=torch.float16, variant="fp16", use_safetensors=True)
+        p.set_progress_bar_config(disable=True)
+        p.enable_model_cpu_offload(gpu_id=best)
+        _sd["pipe"] = p
+        return p
+    except Exception:
+        traceback.print_exc()
+        print("SDXL-Turbo imeshindikana; naendelea bila picha za mwanzo.", flush=True)
+        _sd["failed"] = True
+        return None
+
+
+def _words(text, count):
+    return " ".join((text or "").split()[:count])
+
+
+def image_prompt(characters_en, scene_en):
+    # CLIP inasoma ~tokeni 77 tu, kwa hiyo wahusika kwanza kisha tukio, vyote vifupi.
+    parts = [_words(characters_en, 26).rstrip("."), _words(scene_en, 20).rstrip(".")]
+    parts = [p for p in parts if p]
+    return ". ".join(parts) + ". Wide shot, full bodies, all characters visible, sharp, natural light."
+
+
+def generate_scene_images(job_id, scene_list, characters_en, quality, on_image=None):
+    """scene_list = [(scene_idx, scene_en)] -> {scene_idx: PIL.Image} (ukubwa wa video)."""
+    from PIL import Image
+
+    height, width = RESOLUTION.get(quality, RESOLUTION["fast"])
+    images = {}
+
+    if MOCK:
+        from PIL import ImageDraw
+
+        for k, (idx, _text) in enumerate(scene_list):
+            if job_is_cancelled(job_id):
+                raise JobCancelled()
+            img = Image.new("RGB", (width, height), (30 + 40 * (idx % 5), 90, 160))
+            ImageDraw.Draw(img).text((10, 10), f"scene {idx + 1}", fill=(255, 255, 255))
+            images[idx] = img
+            if on_image:
+                on_image(k + 1, len(scene_list))
+        return images
+
+    sd = get_sdxl()
+    if sd is None:
+        return images
+
+    import torch
+
+    gen_w = 768
+    gen_h = max(256, int(round(gen_w * height / float(width) / 8.0)) * 8)
+    # Seed ileile kwa wahusika walewale: muonekano unabaki karibu kwa scenes na sehemu zote.
+    seed = zlib.crc32((characters_en or "x").encode("utf-8")) & 0x7FFFFFFF
+    for k, (idx, scene_en) in enumerate(scene_list):
+        if job_is_cancelled(job_id):
+            raise JobCancelled()
+        prompt = image_prompt(characters_en, scene_en)
+        print(f"[picha scene {idx + 1}] {prompt}", flush=True)
+        try:
+            out = sd(
+                prompt=prompt, num_inference_steps=4, guidance_scale=0.0,
+                width=gen_w, height=gen_h,
+                generator=torch.Generator("cpu").manual_seed(seed),
+            ).images[0]
+            images[idx] = out.convert("RGB").resize((width, height), Image.LANCZOS)
+        except torch.cuda.OutOfMemoryError:
+            traceback.print_exc()
+            print("SDXL-Turbo imeishiwa memory; naendelea bila picha zilizobaki.", flush=True)
+            break
+        except Exception:
+            traceback.print_exc()
+            print("Picha ya scene imeshindikana; naendelea.", flush=True)
+            break
+        if on_image:
+            on_image(k + 1, len(scene_list))
+    gc.collect()
+    torch.cuda.empty_cache()
+    return images
 
 
 # ----------------------------------------------------------------------------
@@ -546,11 +799,10 @@ def _to_pil(frame):
     return Image.fromarray(arr)
 
 
-def generate_clip(job_id, prompt, quality, length, image, raw_mp4, label, on_step=None):
+def generate_clip(job_id, prompt, quality, num_frames, image, raw_mp4, label, on_step=None):
     """Tengeneza clip moja kwenye raw_mp4. Rudisha fremu ya mwisho (PIL) au None."""
     height, width = RESOLUTION.get(quality, RESOLUTION["fast"])
-    num_frames = FRAMES.get(length, 49)
-    print(f"[{label}] Prompt: {prompt}", flush=True)
+    print(f"[{label}] fremu {num_frames} ({num_frames / FPS:.1f}s), prompt: {prompt}", flush=True)
 
     if job_is_cancelled(job_id):
         raise JobCancelled()
@@ -561,7 +813,7 @@ def generate_clip(job_id, prompt, quality, length, image, raw_mp4, label, on_ste
                 raise JobCancelled()
             if on_step:
                 on_step(k + 1, 4)
-            time.sleep(0.25)
+            time.sleep(0.15)
         seconds = num_frames / FPS
         run_ffmpeg([
             "-f", "lavfi", "-i", f"testsrc=duration={seconds}:size={width}x{height}:rate={FPS}",
@@ -616,9 +868,9 @@ def generate_clip(job_id, prompt, quality, length, image, raw_mp4, label, on_ste
     return last
 
 
-def run_clip(job_id, prompt, quality, length, image, raw_mp4, label, on_step=None):
+def run_clip(job_id, prompt, quality, num_frames, image, raw_mp4, label, on_step=None):
     """Kosa la gpu2: rudi offload (clip hii tu hurudiwa). OOM kwenye ubora wa juu: eleza wazi."""
-    args = (job_id, prompt, quality, length, image, raw_mp4, label, on_step)
+    args = (job_id, prompt, quality, num_frames, image, raw_mp4, label, on_step)
     if MOCK:
         return generate_clip(*args)
     import torch
@@ -672,6 +924,51 @@ def download_start_image(job, workdir):
     return None, ""
 
 
+def speaker_label(name):
+    """Jina la mzungumzaji kwa Kiingereza (neno 1-3), au "" ikiwa tafsiri haijaeleweka."""
+    name = (name or "").strip()
+    if not name:
+        return ""
+    en = translate_to_english(name).strip().strip(".")
+    if not en or len(en.split()) > 3 or len(en) > 30:
+        return ""
+    return en
+
+
+def build_units(scenes, lang, voice_mode, default_frames, speakers, workdir, say):
+    """Geuza scenes kuwa 'units' (clip moja kila moja), sauti kwanza.
+
+    Kila unit: scene_idx, scene_en, dialogue_model, cont (inaendeleza scene iliyotangulia),
+    voice_wav, voice_seconds, num_frames.
+    """
+    units = []
+    for si, item in enumerate(scenes):
+        scene_text = item.get("scene", "")
+        dialogue = item.get("dialogue", "")
+        scene_en = item.get("scene_en") or (
+            translate_to_english(scene_text) if lang == "sw" else scene_text)
+        dialogue_model = (
+            translate_to_english(dialogue) if (lang == "sw" and voice_mode == "model") else dialogue)
+        base = dict(scene_idx=si, scene_en=scene_en, dialogue_model=dialogue_model)
+
+        chunks = None
+        if voice_mode == "tts" and dialogue.strip():
+            say(f"scene {si + 1}: natengeneza sauti ya Kiswahili kwanza ili nipime urefu wake...")
+            chunks = make_voice_chunks(dialogue, speakers, workdir, f"s{si}")
+        if chunks:
+            for ci, chunk in enumerate(chunks):
+                speaker_en = speaker_label(chunk["names"][0]) if chunk["names"] else ""
+                units.append(dict(
+                    base, cont=(ci > 0), voice_wav=chunk["wav"], voice_seconds=chunk["seconds"],
+                    num_frames=frames_for(chunk["seconds"]), names=chunk["names"],
+                    speaker_en=speaker_en,
+                    dialogue_model=chunk["text"] if voice_mode == "model" else dialogue_model))
+        else:
+            units.append(dict(base, cont=False, voice_wav=None, voice_seconds=0.0,
+                              num_frames=default_frames, names=[], speaker_en=""))
+    return units
+
+
 def process_job(job, output_path):
     job_id = job["id"]
     scenes = job.get("scenes") or [
@@ -685,19 +982,21 @@ def process_job(job, output_path):
     length = int(options.get("length", 2))
     chain = bool(options.get("chain", True))
     quality = job.get("quality", "fast")
-    total = len(scenes)
+    default_frames = max(MIN_FRAMES, min(FRAMES.get(length, 49), MAX_FRAMES))
+    state = {"total": len(scenes)}
 
     def pct(index, fraction):
-        return min(97.0, 97.0 * (index + fraction) / total)
+        return min(97.0, 97.0 * (index + fraction) / max(1, state["total"]))
 
     def say(index, fraction, stage, message=None, force=True):
-        report_progress(job_id, index, total, stage, pct(index, fraction), message, force)
+        report_progress(job_id, index, state["total"], stage, pct(index, fraction), message, force)
 
     workdir = tempfile.mkdtemp(prefix=f"job_{job_id}_")
     try:
         part = job.get("part_index")
         head = f"Sehemu {part + 1}: " if part is not None else ""
-        say(0, 0.0, "inaanza", f"{head}Nimepokea kazi: scenes {total}, ubora {quality}, sauti {voice_mode}.")
+        say(0, 0.0, "inaanza",
+            f"{head}Nimepokea kazi: scenes {len(scenes)}, ubora {quality}, sauti {voice_mode}.")
 
         characters_en = job.get("characters_en") or ""
         characters = job.get("characters", "")
@@ -708,61 +1007,93 @@ def process_job(job, output_path):
             else:
                 characters_en = characters
 
-        start_image, start_source = download_start_image(job, workdir)
-        if start_image is not None:
-            say(0, 0.0, "picha", f"Nimepata {start_source}; itakuwa mwanzo wa video.")
+        # 1) Sauti kwanza: urefu wa kila clip unatokana na sauti.
+        speakers = {}
+        units = build_units(
+            scenes, lang, voice_mode, default_frames, speakers, workdir,
+            lambda msg: say(0, 0.0, "sauti", msg))
+        state["total"] = len(units)
+        voiced = sum(1 for u in units if u["voice_wav"])
+        seconds_total = sum(u["num_frames"] for u in units) / float(FPS)
+        if len(units) != len(scenes):
+            say(0, 0.0, "sauti",
+                f"Sentensi ndefu zimegawanywa: scenes {len(scenes)} -> clips {len(units)}.")
+        say(0, 0.0, "sauti",
+            f"Clips {len(units)} (zenye sauti {voiced}), urefu wa jumla takriban sekunde {seconds_total:.0f}.")
 
-        final_paths, speakers, last_frame = [], {}, None
-        for index, item in enumerate(scenes):
-            label = f"scene {index + 1}/{total}"
+        # 2) Picha ya mwanzo kwa kila scene (wahusika + tukio), isipokuwa ukitoa picha yako.
+        scene_images = {}
+        if refs_enabled() and not job.get("image_id"):
+            scene_list, seen = [], set()
+            for unit in units:
+                if unit["scene_idx"] not in seen:
+                    seen.add(unit["scene_idx"])
+                    scene_list.append((unit["scene_idx"], unit["scene_en"]))
+            say(0, 0.0, "picha", "Natengeneza picha ya mwanzo ya kila scene (wahusika wanafanana)...")
+            scene_images = generate_scene_images(
+                job_id, scene_list, characters_en, quality,
+                lambda k, n: say(0, 0.0, f"picha {k}/{n}", f"Picha ya scene {k}/{n} tayari.",
+                                 force=False))
+            if scene_images:
+                say(0, 0.0, "picha", f"Picha {len(scene_images)}/{len(scene_list)} zimekamilika.")
+            else:
+                say(0, 0.0, "picha", "Sikuweza kutengeneza picha; naendelea kwa maandishi tu.")
+
+        start_image, start_source = None, ""
+        if job.get("image_id") or (job.get("prev_job_id") and not scene_images):
+            start_image, start_source = download_start_image(job, workdir)
+            if start_image is not None:
+                say(0, 0.0, "picha", f"Nimepata {start_source}; itakuwa mwanzo wa video.")
+
+        # 3) Clips
+        final_paths, last_frame = [], None
+        n_units = len(units)
+        for index, unit in enumerate(units):
+            label = f"clip {index + 1}/{n_units}"
             if job_is_cancelled(job_id):
                 raise JobCancelled()
 
-            scene_text = item.get("scene", "")
-            dialogue = item.get("dialogue", "")
-            say(index, 0.0, f"scene {index + 1}", f"{label}: naelewa tukio na kuandaa maelezo ya picha...")
-            scene_en = item.get("scene_en") or (
-                translate_to_english(scene_text) if lang == "sw" else scene_text)
-            dialogue_model = (
-                translate_to_english(dialogue) if (lang == "sw" and voice_mode == "model") else dialogue)
-            prompt = build_prompt(characters_en, scene_en, dialogue_model, voice_mode)
-            say(index, 0.05, f"scene {index + 1}", f"{label}: nimeandaa maelezo kwa model: {scene_en[:140]}")
+            talking = bool(unit["voice_wav"])
+            prompt = build_prompt(characters_en, unit["scene_en"], unit["dialogue_model"],
+                                  voice_mode, talking, unit.get("speaker_en", ""))
+            say(index, 0.05, f"clip {index + 1}",
+                f"{label}: tukio: {unit['scene_en'][:140]}")
 
             if index == 0 and start_image is not None:
                 image = start_image
+            elif unit["cont"] and last_frame is not None:
+                image = last_frame                      # sentensi inaendelea: endeleza picha
+            elif scene_images.get(unit["scene_idx"]) is not None:
+                image = scene_images[unit["scene_idx"]]  # scene mpya: picha ya scene
             elif chain and last_frame is not None:
                 image = last_frame
             else:
                 image = None
 
             def on_step(step, steps, index=index):
-                say(index, 0.05 + 0.75 * step / steps, f"scene {index + 1}: hatua {step}/{steps}", force=False)
+                say(index, 0.05 + 0.80 * step / steps, f"clip {index + 1}: hatua {step}/{steps}",
+                    force=False)
 
-            say(index, 0.05, f"scene {index + 1}", f"{label}: natengeneza mwendo na rangi za video...")
+            who = ", ".join(unit["names"]) if unit["names"] else "bila sauti"
+            say(index, 0.05, f"clip {index + 1}",
+                f"{label}: natengeneza video ya sekunde {unit['num_frames'] / FPS:.1f} ({who})...")
             raw_mp4 = os.path.join(workdir, f"raw_{index}.mp4")
             t_clip = time.time()
-            last_frame = run_clip(job_id, prompt, quality, length, image, raw_mp4, label, on_step)
+            last_frame = run_clip(job_id, prompt, quality, unit["num_frames"], image,
+                                  raw_mp4, label, on_step)
 
-            voice_wav, voice_seconds = None, 0.0
-            if voice_mode == "tts" and dialogue.strip():
-                names = ", ".join(n for n, _ in parse_dialogue(dialogue) if n) or "msimulizi"
-                say(index, 0.82, f"sauti scene {index + 1}", f"{label}: naongeza sauti ya Kiswahili ({names})...")
-                wav_path = os.path.join(workdir, f"voice_{index}.wav")
-                seconds = make_voice(dialogue, speakers, wav_path, workdir)
-                if seconds:
-                    voice_wav, voice_seconds = wav_path, seconds
-
-            say(index, 0.92, f"scene {index + 1}", f"{label}: naunganisha picha na sauti...")
+            say(index, 0.92, f"clip {index + 1}", f"{label}: naunganisha picha na sauti...")
             final_mp4 = os.path.join(workdir, f"clip_{index}.mp4")
-            finalize_clip(raw_mp4, voice_wav, voice_seconds, FRAMES.get(length, 49) / FPS, final_mp4)
+            finalize_clip(raw_mp4, unit["voice_wav"], unit["voice_seconds"],
+                          unit["num_frames"] / float(FPS), final_mp4)
             final_paths.append(final_mp4)
-            say(index + 1, 0.0, f"scene {index + 1} imekamilika",
+            say(index + 1, 0.0, f"clip {index + 1} imekamilika",
                 f"{label} imekamilika kwa sekunde {round(time.time() - t_clip)}.")
 
         if job_is_cancelled(job_id):
             raise JobCancelled()
-        report_progress(job_id, total, total, "naunganisha video", 98.0,
-                        "Naunganisha scenes zote kuwa video moja...")
+        report_progress(job_id, n_units, n_units, "naunganisha video", 98.0,
+                        "Naunganisha clips zote kuwa video moja...")
         concat_clips(final_paths, output_path, workdir)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
