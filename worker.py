@@ -56,12 +56,47 @@ TALK_CUE = os.environ.get("TALK_CUE", "1") == "1"
 AMBIENT_VOL = float(os.environ.get("AMBIENT_VOL", "0.15"))
 
 FPS = 24
-# Ukubwa lazima uwe kigawe cha 32. frames = 4k+1.
+# Ukubwa lazima uwe kigawe cha 32. frames = 4k+1.  (urefu, upana) kwa video ya mlalo.
 RESOLUTION = {
     "fast": (224, 384),
     "balanced": (320, 576),
     "high": (480, 832),
 }
+
+# STYLE: realistic (chaguo-msingi) | cinematic3d | cartoon   (options.style inabadilisha kwa kazi moja)
+STYLE_DEFAULT = os.environ.get("STYLE", "realistic")
+STYLES = {
+    "realistic": dict(
+        video=("Photorealistic live-action footage, real fur and skin texture, natural lighting, "
+               "shot on a cinema camera. Not a cartoon, not 3D animation, not an illustration."),
+        image="Photorealistic photograph, ultra detailed, real fur texture, natural light."),
+    "cinematic3d": dict(
+        video="Polished 3D animated film look, natural lighting.",
+        image="3D animated film still, detailed, natural light."),
+    "cartoon": dict(
+        video="Colorful 2D cartoon style, natural lighting.",
+        image="Colorful 2D cartoon illustration."),
+}
+# Hali ya kazi inayoendeshwa (worker inafanya kazi moja kwa wakati)
+CURRENT = {"portrait": False, "style": STYLE_DEFAULT}
+
+
+def style_texts():
+    return STYLES.get(CURRENT["style"], STYLES["realistic"])
+
+
+def resolution(quality):
+    """(height, width) kwa ubora uliochaguliwa; wima = tunabadilishana."""
+    height, width = RESOLUTION.get(quality, RESOLUTION["fast"])
+    return (width, height) if CURRENT["portrait"] else (height, width)
+
+
+def fit_image(img, width, height):
+    """Kata picha ilingane na ukubwa wa video bila kuibana (kichwa kinabaki juu)."""
+    from PIL import Image, ImageOps
+
+    return ImageOps.fit(img.convert("RGB"), (width, height),
+                        method=Image.LANCZOS, centering=(0.5, 0.3))
 FRAMES = {2: 49, 4: 97}           # urefu wa chaguo-msingi kwa scenes zisizo na sauti
 MIN_FRAMES = 49
 MAX_FRAMES = max(MIN_FRAMES, int(os.environ.get("MAX_FRAMES", "97")))
@@ -507,7 +542,7 @@ def build_prompt(characters, scene, dialogue, voice_mode, talking=False, speaker
         else:
             parts.append("The characters are talking, with natural mouth and head movement.")
     parts.append("Medium wide shot, all characters fully visible and staying in frame. "
-                 "Static camera, no zoom, no camera movement. Natural lighting.")
+                 "Static camera, no zoom, no camera movement. " + style_texts()["video"])
     if voice_mode == "model" and dialogue.strip():
         parts.append(
             f"Audio: {dialogue.strip().rstrip('.')}, with natural ambient sounds."
@@ -583,16 +618,16 @@ def _words(text, count):
 
 def image_prompt(characters_en, scene_en):
     # CLIP inasoma ~tokeni 77 tu, kwa hiyo wahusika kwanza kisha tukio, vyote vifupi.
-    parts = [_words(characters_en, 26).rstrip("."), _words(scene_en, 20).rstrip(".")]
+    parts = [_words(characters_en, 22).rstrip("."), _words(scene_en, 16).rstrip(".")]
     parts = [p for p in parts if p]
-    return ". ".join(parts) + ". Wide shot, full bodies, all characters visible, sharp, natural light."
+    return style_texts()["image"] + " " + ". ".join(parts) + ". Wide shot, full body."
 
 
 def generate_scene_images(job_id, scene_list, characters_en, quality, on_image=None):
     """scene_list = [(scene_idx, scene_en)] -> {scene_idx: PIL.Image} (ukubwa wa video)."""
     from PIL import Image
 
-    height, width = RESOLUTION.get(quality, RESOLUTION["fast"])
+    height, width = resolution(quality)
     images = {}
 
     if MOCK:
@@ -614,8 +649,12 @@ def generate_scene_images(job_id, scene_list, characters_en, quality, on_image=N
 
     import torch
 
-    gen_w = 768
-    gen_h = max(256, int(round(gen_w * height / float(width) / 8.0)) * 8)
+    if height > width:   # wima
+        gen_h = 768
+        gen_w = max(256, int(round(gen_h * width / float(height) / 8.0)) * 8)
+    else:
+        gen_w = 768
+        gen_h = max(256, int(round(gen_w * height / float(width) / 8.0)) * 8)
     # Seed ileile kwa wahusika walewale: muonekano unabaki karibu kwa scenes na sehemu zote.
     seed = zlib.crc32((characters_en or "x").encode("utf-8")) & 0x7FFFFFFF
     for k, (idx, scene_en) in enumerate(scene_list):
@@ -843,7 +882,7 @@ def _to_pil(frame):
 
 def generate_clip(job_id, prompt, quality, num_frames, image, raw_mp4, label, on_step=None):
     """Tengeneza clip moja kwenye raw_mp4. Rudisha fremu ya mwisho (PIL) au None."""
-    height, width = RESOLUTION.get(quality, RESOLUTION["fast"])
+    height, width = resolution(quality)
     print(f"[{label}] fremu {num_frames} ({num_frames / FPS:.1f}s), prompt: {prompt}", flush=True)
 
     if job_is_cancelled(job_id):
@@ -1056,6 +1095,9 @@ def process_job(job, output_path):
     quality = job.get("quality", "fast")
     default_frames = max(MIN_FRAMES, min(FRAMES.get(length, 49), FRAME_CAP["v"]))
     state = {"total": len(scenes)}
+    CURRENT["style"] = options.get("style") if options.get("style") in STYLES else STYLE_DEFAULT
+    aspect = options.get("aspect") or os.environ.get("ASPECT", "")
+    CURRENT["portrait"] = aspect == "portrait"
 
     def pct(index, fraction):
         return min(97.0, 97.0 * (index + fraction) / max(1, state["total"]))
@@ -1078,6 +1120,19 @@ def process_job(job, output_path):
                 characters_en = translate_to_english(characters)
             else:
                 characters_en = characters
+
+        # Picha ya mtumiaji kwanza: uelekeo wa video (wima/mlalo) unafuata picha yake.
+        start_image, start_source = None, ""
+        if job.get("image_id"):
+            raw_image, start_source = download_start_image(job, workdir)
+            if raw_image is not None:
+                if not aspect:
+                    CURRENT["portrait"] = raw_image.height > raw_image.width * 1.1
+                h_px, w_px = resolution(quality)
+                start_image = fit_image(raw_image, w_px, h_px)
+                say(0, 0.0, "picha",
+                    f"Nimepata {start_source} ({raw_image.width}x{raw_image.height}); "
+                    f"video itakuwa {'wima' if CURRENT['portrait'] else 'mlalo'} {w_px}x{h_px}.")
 
         # 1) Sauti kwanza: urefu wa kila clip unatokana na sauti.
         speakers = {}
@@ -1111,8 +1166,7 @@ def process_job(job, output_path):
             else:
                 say(0, 0.0, "picha", "Sikuweza kutengeneza picha; naendelea kwa maandishi tu.")
 
-        start_image, start_source = None, ""
-        if job.get("image_id") or (job.get("prev_job_id") and not scene_images):
+        if start_image is None and job.get("prev_job_id") and not scene_images:
             start_image, start_source = download_start_image(job, workdir)
             if start_image is not None:
                 say(0, 0.0, "picha", f"Nimepata {start_source}; itakuwa mwanzo wa video.")
