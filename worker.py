@@ -67,8 +67,16 @@ MIN_FRAMES = 49
 MAX_FRAMES = max(MIN_FRAMES, int(os.environ.get("MAX_FRAMES", "97")))
 MAX_FRAMES = 4 * ((MAX_FRAMES - 1) // 4) + 1
 LEAD, TAIL, GAP = 0.15, 0.30, 0.25   # kimya kabla/baada ya sauti na kati ya mistari (sekunde)
-# Sauti ya kipande kimoja isizidi hii (ili ipate nafasi ndani ya clip ndefu zaidi)
-PIECE_LIMIT = (MAX_FRAMES - 1) / float(FPS) - LEAD - TAIL
+# Kikomo cha fremu kwa clip moja. Kinashuka kiotomatiki GPU ikiishiwa memory (97 -> 73 -> 49)
+# na kinakumbukwa hadi worker izimwe.
+FRAME_CAP = {"v": MAX_FRAMES}
+
+
+def piece_limit():
+    """Sauti ya kipande kimoja isizidi hii (ili ipate nafasi ndani ya clip ndefu zaidi)."""
+    return (FRAME_CAP["v"] - 1) / float(FPS) - LEAD - TAIL
+
+
 PITCH = [1.0, 0.85, 1.15, 0.75]  # sauti tofauti kwa wahusika tofauti
 
 pipe = None
@@ -349,7 +357,7 @@ def frames_for(seconds):
     """Idadi ya fremu (4k+1) inayotosha sekunde hizi, ndani ya MIN..MAX_FRAMES."""
     n = int(math.ceil(seconds * FPS))
     frames = 4 * int(math.ceil((n - 1) / 4.0)) + 1
-    return max(MIN_FRAMES, min(MAX_FRAMES, frames))
+    return max(MIN_FRAMES, min(FRAME_CAP["v"], frames))
 
 
 def make_voice_chunks(dialogue, speakers, workdir, tag):
@@ -362,6 +370,7 @@ def make_voice_chunks(dialogue, speakers, workdir, tag):
     lines = parse_dialogue(dialogue)
     if not lines:
         return None
+    limit = piece_limit()
     try:
         import numpy as np
 
@@ -373,7 +382,7 @@ def make_voice_chunks(dialogue, speakers, workdir, tag):
             if name not in speakers:
                 speakers[name] = len(speakers)
             for txt, samples, rate in fit_pieces(
-                    spoken, speakers[name], workdir, f"{tag}_{li}", PIECE_LIMIT):
+                    spoken, speakers[name], workdir, f"{tag}_{li}", limit):
                 if base_rate is None:
                     base_rate = rate
                 pieces.append((name, txt, _resample(samples, rate, base_rate)))
@@ -407,7 +416,7 @@ def make_voice_chunks(dialogue, speakers, workdir, tag):
 
         for piece in pieces:
             dur = len(piece[2]) / float(base_rate)
-            if cur and (cur[-1][0] != piece[0] or cur_dur + GAP + dur > PIECE_LIMIT):
+            if cur and (cur[-1][0] != piece[0] or cur_dur + GAP + dur > limit):
                 flush()
                 cur, cur_dur = [piece], dur
             else:
@@ -744,6 +753,8 @@ def load_pipe():
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import torch
 
+    _install_cat_fix()
+
     if torch.cuda.device_count() < 2:
         names = ["offload"]
     elif STRATEGY == "auto":
@@ -787,6 +798,37 @@ def fallback_to_offload():
 # ----------------------------------------------------------------------------
 # Kutengeneza clip moja
 # ----------------------------------------------------------------------------
+def _install_cat_fix():
+    """Rekebisha hitilafu ya diffusers kwenye image-to-video na GPU mbili.
+
+    Pipeline inaunganisha latents (cuda:0) na first_frame_latents (cuda:1) kwa torch.cat.
+    Hapa torch.cat inajaribu kawaida; ikikataa kwa sababu ya vifaa tofauti, inahamisha
+    tensors zote kwenye kifaa cha ya kwanza kisha inajaribu tena.
+    """
+    import torch
+
+    if getattr(torch, "_cat_device_fix", False):
+        return
+    original = torch.cat
+
+    def cat(tensors, dim=0, **kwargs):
+        try:
+            return original(tensors, dim=dim, **kwargs)
+        except RuntimeError as exc:
+            if "same device" not in str(exc):
+                raise
+            tensors = list(tensors)
+            device = tensors[0].device
+            if not getattr(torch, "_cat_fix_logged", False):
+                print(f"torch.cat: nahamisha tensors kwenye {device} (image-to-video na GPU mbili).",
+                      flush=True)
+                torch._cat_fix_logged = True
+            return original([t.to(device) for t in tensors], dim=dim, **kwargs)
+
+    torch.cat = cat
+    torch._cat_device_fix = True
+
+
 def _to_pil(frame):
     from PIL import Image
     import numpy as np
@@ -808,6 +850,9 @@ def generate_clip(job_id, prompt, quality, num_frames, image, raw_mp4, label, on
         raise JobCancelled()
 
     if MOCK:
+        limit_sim = int(os.environ.get("MOCK_OOM_FRAMES", "0"))
+        if limit_sim and num_frames > limit_sim:
+            raise RuntimeError("CUDA out of memory (simulated)")
         for k in range(4):
             if job_is_cancelled(job_id):
                 raise JobCancelled()
@@ -868,34 +913,61 @@ def generate_clip(job_id, prompt, quality, num_frames, image, raw_mp4, label, on
     return last
 
 
-def run_clip(job_id, prompt, quality, num_frames, image, raw_mp4, label, on_step=None):
-    """Kosa la gpu2: rudi offload (clip hii tu hurudiwa). OOM kwenye ubora wa juu: eleza wazi."""
-    args = (job_id, prompt, quality, num_frames, image, raw_mp4, label, on_step)
-    if MOCK:
-        return generate_clip(*args)
-    import torch
+def _is_oom(exc):
+    return type(exc).__name__ == "OutOfMemoryError" or "out of memory" in str(exc).lower()
 
+
+def _smaller_frames(frames):
+    for candidate in (97, 73, 49):
+        if candidate < frames:
+            return candidate
+    return None
+
+
+def _empty_cache():
+    gc.collect()
     try:
-        return generate_clip(*args)
-    except JobCancelled:
-        raise
-    except torch.cuda.OutOfMemoryError:
+        import torch
+
         torch.cuda.empty_cache()
-        if quality != "fast":
-            raise RuntimeError(
-                "GPU inaishiwa memory kwa ubora huu. Chagua ubora wa chini (Wastani au Haraka)."
-            )
-        if ACTIVE_STRATEGY == "offload":
-            raise
-        traceback.print_exc()
-        fallback_to_offload()
-        return generate_clip(*args)
     except Exception:
-        if ACTIVE_STRATEGY == "offload":
+        pass
+
+
+def run_clip(job_id, prompt, quality, num_frames, image, raw_mp4, label, on_step=None, notify=None):
+    """Tengeneza clip. Memory ikiisha: punguza fremu (97 -> 73 -> 49) kabla ya kitu kingine.
+    Kosa lingine kwenye gpu2: rudi offload (mara moja). Rudisha (fremu_ya_mwisho, fremu_zilizotumika).
+    """
+    frames = min(num_frames, FRAME_CAP["v"])
+    reloaded = False
+    while True:
+        try:
+            last = generate_clip(job_id, prompt, quality, frames, image, raw_mp4, label, on_step)
+            return last, frames
+        except JobCancelled:
             raise
-        traceback.print_exc()
-        fallback_to_offload()
-        return generate_clip(*args)
+        except Exception as exc:
+            traceback.print_exc()
+            if _is_oom(exc):
+                _empty_cache()
+                smaller = _smaller_frames(frames)
+                if smaller:
+                    FRAME_CAP["v"] = min(FRAME_CAP["v"], smaller)
+                    msg = (f"GPU imeishiwa memory kwa fremu {frames}; napunguza hadi {smaller} "
+                           f"(sekunde {smaller / FPS:.1f}).")
+                    print(msg, flush=True)
+                    if notify:
+                        notify(msg)
+                    frames = smaller
+                    continue
+                if quality != "fast":
+                    raise RuntimeError(
+                        "GPU inaishiwa memory kwa ubora huu. Chagua ubora wa chini (Wastani au Haraka)."
+                    )
+            if MOCK or ACTIVE_STRATEGY == "offload" or reloaded:
+                raise
+            fallback_to_offload()
+            reloaded = True
 
 
 # ----------------------------------------------------------------------------
@@ -982,7 +1054,7 @@ def process_job(job, output_path):
     length = int(options.get("length", 2))
     chain = bool(options.get("chain", True))
     quality = job.get("quality", "fast")
-    default_frames = max(MIN_FRAMES, min(FRAMES.get(length, 49), MAX_FRAMES))
+    default_frames = max(MIN_FRAMES, min(FRAMES.get(length, 49), FRAME_CAP["v"]))
     state = {"total": len(scenes)}
 
     def pct(index, fraction):
@@ -1079,8 +1151,10 @@ def process_job(job, output_path):
                 f"{label}: natengeneza video ya sekunde {unit['num_frames'] / FPS:.1f} ({who})...")
             raw_mp4 = os.path.join(workdir, f"raw_{index}.mp4")
             t_clip = time.time()
-            last_frame = run_clip(job_id, prompt, quality, unit["num_frames"], image,
-                                  raw_mp4, label, on_step)
+            last_frame, used_frames = run_clip(
+                job_id, prompt, quality, unit["num_frames"], image, raw_mp4, label, on_step,
+                notify=lambda msg, index=index: say(index, 0.1, f"clip {index + 1}", msg))
+            unit["num_frames"] = used_frames
 
             say(index, 0.92, f"clip {index + 1}", f"{label}: naunganisha picha na sauti...")
             final_mp4 = os.path.join(workdir, f"clip_{index}.mp4")
