@@ -398,7 +398,7 @@ def build_plan_request(req, clip_s):
     elif req.get("image_id"):
         image_note = ("A reference image of a character is provided. Scene 1 starts from that image; keep the character's look.")
     system = PLAN_SYSTEM.format(
-        clip_s=clip_s, max_words=max(3, int(clip_s * WORDS_PER_SECOND)),
+        clip_s=clip_s, max_words=max(8, int(clip_s * WORDS_PER_SECOND)),
         lang_name="Swahili" if req["lang"] == "sw" else "English",
         n_target=n_target, duration=req["duration"], image_note=image_note)
     user = {
